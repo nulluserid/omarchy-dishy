@@ -776,7 +776,9 @@ Panel {
               width: (parent.width - 2 * parent.spacing) * 0.32
               label: "All-time"
               value: root.hasData && s.usage
-                ? "↓ " + Model.fmtGB(s.usage.allTimeDownGB) + " ↑ " + Model.fmtGB(s.usage.allTimeUpGB) : ""
+                ? "↓ " + Model.fmtGB(Model.lifetimeGB(s.usage.allTimeDownGB, s.usage.downGB))
+                  + " ↑ " + Model.fmtGB(Model.lifetimeGB(s.usage.allTimeUpGB, s.usage.upGB))
+                : ""
             }
 
             // 36 %: the widest cell, so "99.5% today / 100.0% session" fits.
