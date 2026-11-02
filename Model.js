@@ -493,6 +493,8 @@ function summary(status) {
   if (live.latencyMs !== null && live.latencyMs !== undefined) parts.push(fmtMs(live.latencyMs))
   if (live.downMbps !== null && live.downMbps !== undefined)
     parts.push("↓" + fmtMbps(live.downMbps) + " ↑" + fmtMbps(live.upMbps))
-  if (live.powerW !== null && live.powerW !== undefined) parts.push(fmtW(live.powerW))
+  // 0 means the dish does not meter draw (see Panel.qml hasPower): leave it
+  // out of the tooltip rather than reporting a false 0.0 W.
+  if (live.powerW > 0) parts.push(fmtW(live.powerW))
   return parts.join("  ·  ")
 }
