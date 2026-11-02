@@ -242,6 +242,18 @@ function headerSegments(status) {
   return out
 }
 
+// Mean of the non-null entries (null when there is no data): window summary
+// for the trailing-24h chart, where a gap means "no active traffic", not zero.
+function mean(values) {
+  if (!Array.isArray(values)) return null
+  var sum = 0, n = 0
+  for (var i = 0; i < values.length; i++) {
+    var v = num(values[i])
+    if (v !== null) { sum += v; n++ }
+  }
+  return n ? sum / n : null
+}
+
 // Nearest-rank percentile over non-null entries; null when no data.
 function percentile(values, p) {
   var vals = []
@@ -355,19 +367,50 @@ function sameMap(a, b) {
 // Minutes in the day file's fixed axis (CONTRACT.md "day-YYYYMMDD.json").
 var DAY_MINUTES = 1440
 
-// A day file's typical-down series on a fixed 24-hour axis: one entry per
-// minute of the day in minute-of-day order — null for a minute without data
-// and for every minute after `now` (the minute of the day), which the daemon
-// has not written yet. So "now" sits at its place in the day and the plot
-// does not look cut off in the morning. The file's own layout does not
-// change: this reads it exactly as the growing plot did.
-function dayAxis(dayData, now) {
-  var out = []
-  var m = dayData && dayData.minutes ? dayData.minutes : []
-  var last = Math.min(Math.max(0, Math.floor(num(now, 0))), DAY_MINUTES - 1)
+// day-YYYYMMDD.json after parseBounded, or null when its shape is off:
+// date a YYYY-MM-DD string, lastTs a finite non-negative number, and
+// minutes an array of exactly DAY_MINUTES plain objects whose downTyp,
+// when present, is a finite non-negative number (CONTRACT.md: zero or
+// absent = no data). The panel walks two day files on every 2 s reload,
+// so a tampered day file degrades like an unreadable one instead of
+// scaling with file content.
+function validDay(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null
+  if (typeof d.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d.date)) return null
+  if (typeof d.lastTs !== "number" || !isFinite(d.lastTs) || d.lastTs < 0) return null
+  var m = d.minutes
+  if (!Array.isArray(m) || m.length !== DAY_MINUTES) return null
   for (var i = 0; i < DAY_MINUTES; i++) {
-    var v = i <= last && i < m.length ? m[i] : null
-    out.push(v && v.downTyp ? v.downTyp : null)
+    var e = m[i]
+    if (!e || typeof e !== "object" || Array.isArray(e)) return null
+    if (e.downTyp !== undefined && e.downTyp !== null) {
+      if (typeof e.downTyp !== "number" || !isFinite(e.downTyp) || e.downTyp < 0) return null
+    }
+  }
+  return d
+}
+
+// Trailing 24 h of per-minute typical downlink, oldest → newest, as a fixed
+// DAY_MINUTES (1440) slot window: yesterday's minutes (cur+1 … 1439) then
+// today's (0 … cur). Each day file stores {} for minutes with no data
+// (backend dayMinute), which maps to a null gap. The window length is
+// constant so time-per-pixel stays fixed and the midnight roll no longer
+// blanks the plot — a fresh install simply has gaps on the left.
+function rolling24h(prevDay, today, curMinute) {
+  var prev = prevDay && Array.isArray(prevDay.minutes) ? prevDay.minutes : []
+  var curr = today && Array.isArray(today.minutes) ? today.minutes : []
+  var cur = Math.min(Math.max(0, Math.floor(num(curMinute, 0))), DAY_MINUTES - 1)
+  var out = []
+  var i, m, v
+  for (i = cur + 1; i < DAY_MINUTES; i++) {
+    m = i < prev.length ? prev[i] : null
+    v = m && typeof m === "object" && !Array.isArray(m) ? m.downTyp : null
+    out.push(typeof v === "number" && isFinite(v) && v > 0 ? v : null)
+  }
+  for (i = 0; i <= cur; i++) {
+    m = i < curr.length ? curr[i] : null
+    v = m && typeof m === "object" && !Array.isArray(m) ? m.downTyp : null
+    out.push(typeof v === "number" && isFinite(v) && v > 0 ? v : null)
   }
   return out
 }

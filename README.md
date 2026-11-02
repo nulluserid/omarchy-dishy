@@ -57,9 +57,10 @@ data.
     their values in the header) beside throughput (down fill / up line,
     each value in its series' colour) — drop strip and 15-min drop stats
     under the latency plot
-  - Today chart (per-minute typical active throughput on a fixed 24-hour
-    axis, the day's peak in its header; 30-day rolling history in
-    `<state dir>/dishes/<dish-id>/day-YYYYMMDD.json`; the state dir is
+  - Last 24h chart (per-minute typical active throughput on a fixed
+    trailing 24-hour window, stitched from the current and previous day
+    files in `<state dir>/dishes/<dish-id>/day-YYYYMMDD.json`, with
+    avg/peak in its header; 30-day rolling history; the state dir is
     `$XDG_STATE_HOME/starlinkd`, else `~/.local/state/starlinkd`) beside
     power draw
   - recent outages with cause and duration (dish-reported, latest three)

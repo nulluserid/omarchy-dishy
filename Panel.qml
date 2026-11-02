@@ -105,41 +105,68 @@ Panel {
   }
 
   // day-YYYYMMDD.json: per-minute day aggregates, read only while open;
-  // null = unreadable/missing/oversize (empty Today graph).
+  // null = unreadable/missing/oversize/malformed (gaps in the Last 24h graph).
   // Lives in the current dish's partition (CONTRACT.md v4): the daemon's
   // own `dish.dir` names it (Model.dishDir), which during an identity switch
   // is the current dish's partition, not the pending id's. Only older
   // daemons lack the field; they get the sanitized id as a fallback.
-  // The stamp re-binds at local midnight; the path follows the dish.
+  // The chart is a fixed trailing 24 h window, so yesterday's file is stitched
+  // in ahead of today's (Model.rolling24h) — otherwise the plot went blank at
+  // the local midnight roll, discarding a full day of data still on disk. Both
+  // stamps re-bind at local midnight; both paths follow the dish.
   property var dayData: null
-  property string dayStamp: Qt.formatDateTime(new Date(), "yyyyMMdd")
-  readonly property string dayPath: {
-    var dir = Model.dishDir(s)
-    return root.stateDir + (dir !== "" ? "/dishes/" + dir : "")
-      + "/day-" + root.dayStamp + ".json"
+  property var prevDayData: null
+  property string dayStamp: root.stampOffset(new Date(), 0)
+  property string prevDayStamp: root.stampOffset(new Date(), -1)
+
+  function stampOffset(base, days) {
+    var d = new Date(base.getTime())
+    d.setDate(d.getDate() + days) // local-date arithmetic survives DST, unlike now-24h
+    return Qt.formatDateTime(d, "yyyyMMdd")
   }
-  function reloadDay() {
-    root.dayStamp = Qt.formatDateTime(new Date(), "yyyyMMdd")
+
+  readonly property string dayDir: Model.dishDir(s)
+  // Empty until the dish identity arrives from the bar widget: an empty path
+  // is a no-op for FileView, so the panel load does not probe a root-level
+  // day file that never exists.
+  readonly property string dayBase:
+    root.dayDir === "" ? "" : root.stateDir + "/dishes/" + root.dayDir + "/day-"
+  readonly property string dayPath:
+    root.dayBase === "" ? "" : root.dayBase + root.dayStamp + ".json"
+  readonly property string prevDayPath:
+    root.dayBase === "" ? "" : root.dayBase + root.prevDayStamp + ".json"
+
+  function readDay(file) {
+    if (file.path === "") return null
     try {
-      dayFile.reload()
-      root.dayData = Model.parseBounded(dayFile.text(), Model.MAX_DAY_CHARS)
+      file.reload()
+      return Model.validDay(Model.parseBounded(file.text(), Model.MAX_DAY_CHARS))
     } catch (e) {
-      root.dayData = null
+      return null
     }
+  }
+
+  function reloadDay() {
     var now = new Date()
-    var next = Model.dayAxis(root.dayData, now.getHours() * 60 + now.getMinutes())
+    root.dayStamp = root.stampOffset(now, 0)
+    root.prevDayStamp = root.stampOffset(now, -1)
+    root.dayData = root.readDay(dayFile)
+    root.prevDayData = root.readDay(prevDayFile)
+    var next = Model.rolling24h(root.prevDayData, root.dayData, now.getHours() * 60 + now.getMinutes())
     if (!Model.sameSeries(root.daySeries, next)) root.daySeries = next
   }
 
-  // Today's typical-down series on the day's fixed axis (Model.dayAxis): one
-  // entry per minute of the day, null for a minute without data and for every
-  // minute still to come, so "now" sits at its place in the day and the plot
-  // does not look cut off in the morning. It is replaced only when its
-  // content differs (Model.sameSeries): the Canvas repaints on a real change
-  // and not on every 2 s reload, whose parse yields a fresh, identical file.
+  // Trailing 24 h typical-down series on a fixed 1440-slot window
+  // (Model.rolling24h): yesterday's tail followed by today's elapsed minutes,
+  // with null gaps where there is no data. Replaced only when its content
+  // differs (Model.sameSeries): the Canvas repaints on a real change and not
+  // on every 2 s reload, whose parse yields fresh, identical files.
   property var daySeries: []
 
-  // Today's peak typical, for the section value line.
+  // Window mean typical-down, for the section value line beside the peak.
+  readonly property var dayAvg: Model.mean(root.daySeries)
+
+  // Peak typical over that window, for the section value line.
   readonly property var dayPeak: {
     var peak = null
     var a = root.daySeries
@@ -574,15 +601,20 @@ Panel {
             }
           }
 
-          // ---- Today | Power grid ----
+          // ---- Last 24h | Power grid ----
           Row {
             width: parent.width
             spacing: Style.space(10)
 
             GraphSection {
               width: root.hasPower ? (parent.width - parent.spacing) / 2 : parent.width
-              title: "Today"
-              valueText: root.dayPeak !== null ? "peak " + Model.fmtMbps(root.dayPeak) : "—"
+              title: "Last 24h"
+              valueText: {
+                var parts = []
+                if (root.dayAvg !== null) parts.push("avg " + Model.fmtMbps(root.dayAvg))
+                if (root.dayPeak !== null) parts.push("peak " + Model.fmtMbps(root.dayPeak))
+                return parts.length ? parts.join(" · ") : "—"
+              }
               series: root.daySeries
               autoScale: true
               maxValue: 100
@@ -882,12 +914,13 @@ Panel {
     command: []
   }
 
-  // Neither read here logs a failure: a missing file is normal — hist.json
-  // until the daemon's first dashboard-open tick, a day file until the first
-  // minute of the day has been written — and Quickshell would log a load
-  // error on every such reload.
+  // None of these reads log a failure: a missing file is normal — hist.json
+  // until the daemon's first dashboard-open tick, today's day file until the
+  // first minute of the day has been written, yesterday's on a fresh install —
+  // and Quickshell would log a load error on every such reload.
   FileView { id: histFile; path: root.stateDir + "/hist.json"; blockLoading: true; printErrors: false }
   FileView { id: dayFile; path: root.dayPath; blockLoading: true; printErrors: false }
+  FileView { id: prevDayFile; path: root.prevDayPath; blockLoading: true; printErrors: false }
 
   Process {
     id: ctl
