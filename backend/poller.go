@@ -240,6 +240,16 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 			if ds := s.GetDeviceState(); ds != nil {
 				uptime, haveUp = ds.GetUptimeS(), true
 			}
+			// The live power figure follows the dish's latest accepted answer,
+			// not its cursor. One without a full powerIn ring leaves no reading,
+			// whether or not ingest() finds a new sample to apply below: an
+			// unchanged cursor returns from ingest() before consume() runs.
+			// The ring keeps what it measured and turns null as it moves on;
+			// ingest() takes the figure from the ring's newest slot again as
+			// soon as an answer carries the ring, moved cursor or not.
+			if len(hh.GetPowerIn()) != ringSize {
+				d.lastPowerW = 0
+			}
 			res = d.ingest(hh, uptime, haveUp, now)
 			d.lastHist = now
 			// Bounded once, at ingestion: both consumers below see the same
@@ -416,7 +426,8 @@ type ingestResult struct {
 // cursor wrapping from an actual reset. On the first tick (and after a
 // reboot) the whole ring is consumed so graphs are immediately complete;
 // usage counters are gated per-sample by wall time (see consume) so a
-// restart never re-counts the overlap.
+// restart never re-counts the overlap. An unchanged cursor applies nothing,
+// but the live power figure still follows the answer (takeLivePower).
 func (d *daemon) ingest(h *dish.DishGetHistoryResponse, uptime uint64, haveUptime bool, now time.Time) ingestResult {
 	cur := h.GetCurrent()
 	if !d.sampled {
@@ -450,6 +461,10 @@ func (d *daemon) ingest(h *dish.DishGetHistoryResponse, uptime uint64, haveUptim
 	d.prevCur = cur
 	d.markUptime(uptime, haveUptime)
 	if count == 0 {
+		// Nothing new to apply, but the answer is still the dish's latest
+		// word on power: the figure follows the ring's newest slot, which
+		// holds the same sample as before.
+		d.takeLivePower(h, int(cur))
 		return ingestResult{}
 	}
 	return d.consume(h, count, int(cur), now)
@@ -539,17 +554,7 @@ func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now 
 				d.arrays[aLat][slot], float64(drop[slot]), d.arrays[aPow][slot])
 		}
 	}
-	newestSlot := ((newest % ringSize) + ringSize) % ringSize
-	if hasPow {
-		if p := d.arrays[aPow][newestSlot]; p != nil {
-			d.lastPowerW = *p // carried through phantoms, so never a fake 0
-		}
-	} else {
-		// No powerIn in this answer: the dish never reported power, or has
-		// stopped. The last reading is not a live one, so it is not held
-		// up as it; the ring goes null as it turns over.
-		d.lastPowerW = 0
-	}
+	d.takeLivePower(h, newest)
 	if real {
 		d.lastSampleWall = now // freshness anchor for typicalDownNow
 	}
@@ -557,6 +562,24 @@ func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now 
 	d.hasHist = true
 	d.lastNewest = newest
 	return res
+}
+
+// takeLivePower makes the live power figure follow one accepted history
+// answer whose samples have been applied — all of them in consume(), or
+// none because the cursor had not moved. An answer with the full powerIn
+// ring sets the figure to the ring's newest slot: the sample that answer
+// ended with, a phantom's carried from the one before it, so never a fake
+// 0 W. A 0 W sample sets 0, and nothing is published for it. A null slot
+// leaves the figure as it is: there is no reading in it. An answer without
+// the ring has nothing to take here; goodTick clears the figure for it.
+func (d *daemon) takeLivePower(h *dish.DishGetHistoryResponse, newest int) {
+	if len(h.GetPowerIn()) != ringSize {
+		return
+	}
+	newestSlot := ((newest % ringSize) + ringSize) % ringSize
+	if p := d.arrays[aPow][newestSlot]; p != nil {
+		d.lastPowerW = *p
+	}
 }
 
 func pf(v float64, n int) *float64 {

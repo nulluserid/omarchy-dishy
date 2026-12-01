@@ -563,6 +563,130 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		}
 	})
 
+	t.Run("metered, then power_in stops at an unchanged cursor", func(t *testing.T) {
+		// The dish can answer again before its ring has moved on — no new
+		// sample, so ingest() has nothing to apply. That answer is still the
+		// dish's latest word on power, and it carries none: the live figure
+		// goes with it, not with the next sample. (The completion audit of
+		// v1.8.0: the reading used to survive this tick.)
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; !has || got != 13.5 {
+			t.Fatalf("live.powerW = %v while the dish reports power, want 13.5", got)
+		}
+		c.history.PowerIn = nil // the same history answer, cursor still 5
+		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
+		if d.lastNewest != 5 {
+			t.Fatalf("ring moved to %d, want the unchanged cursor 5 this case is about", d.lastNewest)
+		}
+		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("live.powerW = %v after power_in stopped at an unchanged cursor, want no key", got)
+		}
+	})
+
+	t.Run("power_in returns", func(t *testing.T) {
+		// Clearing the figure is not a latch: the next answer that carries
+		// the ring publishes its newest sample again — the new one, not the
+		// reading from before the gap.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		c.history = mkHist(7, []float32{20}, []float32{0})
+		c.history.PowerIn = nil
+		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("live.powerW = %v while power_in is absent, want no key", got)
+		}
+		c.history = mkHist(9, []float32{20}, []float32{0})
+		for i := range c.history.PowerIn {
+			c.history.PowerIn[i] = 20
+		}
+		d.goodTick(t0.Add(4*time.Second), c.status, false, true, 2*time.Second)
+		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; !has || got != float64(20) {
+			t.Fatalf("live.powerW = %v once power_in returns, want 20 (the new sample)", got)
+		}
+	})
+
+	t.Run("power_in returns at an unchanged cursor", func(t *testing.T) {
+		// The mirror of the case above: the ring comes back on an answer
+		// whose cursor has not moved either, so there is no new sample to
+		// apply. The ring's newest slot still holds the sample it measured,
+		// and the live figure is taken from it on that tick, not the next.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		c.history.PowerIn = nil
+		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("live.powerW = %v while power_in is absent, want no key", got)
+		}
+		c.history = mkHist(5, []float32{20}, []float32{0}) // the ring is back, cursor still 5
+		d.goodTick(t0.Add(4*time.Second), c.status, false, true, 2*time.Second)
+		if d.lastNewest != 5 {
+			t.Fatalf("ring moved to %d, want the unchanged cursor 5 this case is about", d.lastNewest)
+		}
+		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; !has || got != 13.5 {
+			t.Fatalf("live.powerW = %v once the ring returns at an unchanged cursor, want 13.5", got)
+		}
+	})
+
+	t.Run("dropped at an advanced cursor, returning at an unchanged one", func(t *testing.T) {
+		// Here the answer without the ring did move the ring, so its newest
+		// slot is null, and stays null when the ring returns on an answer
+		// that does not move it: there is no sample to read until a new one
+		// arrives. What is published as live must then be what hist.json
+		// shows at its newest slot — nothing — on every tick of the sequence.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		// agree checks one tick: live.powerW is published exactly when
+		// hist.json's newest powerW slot holds a sample, and with its value.
+		agree := func(step string, want any) {
+			t.Helper()
+			live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+			series, _ := readJSON(t, dir, "hist.json")["powerW"].([]any)
+			got, has := live["powerW"]
+			newest := series[ringSize-1] // oldest→newest: the newest sample is last
+			if has != (newest != nil) || has && got != newest {
+				t.Fatalf("%s: live.powerW = %v (published %v), hist.json's newest powerW = %v; want them to agree",
+					step, got, has, newest)
+			}
+			if has != (want != nil) || has && got != want {
+				t.Fatalf("%s: live.powerW = %v, want %v", step, got, want)
+			}
+		}
+		// Dashboard ticks: hist.json is written on each, as the panel reads it.
+		d.goodTick(t0, c.status, true, true, 2*time.Second)
+		agree("metered", 13.5)
+		c.history = mkHist(7, []float32{20}, []float32{0})
+		c.history.PowerIn = nil
+		d.goodTick(t0.Add(2*time.Second), c.status, true, true, 2*time.Second)
+		agree("power_in dropped, cursor 5 → 7", nil)
+		c.history = mkHist(7, []float32{20}, []float32{0})
+		d.goodTick(t0.Add(4*time.Second), c.status, true, true, 2*time.Second)
+		agree("power_in returns, cursor still 7", nil)
+		c.history = mkHist(9, []float32{20}, []float32{0})
+		for i := range c.history.PowerIn {
+			c.history.PowerIn[i] = 20
+		}
+		d.goodTick(t0.Add(6*time.Second), c.status, true, true, 2*time.Second)
+		agree("a new sample, cursor 7 → 9", float64(20))
+	})
+
 	t.Run("before the first history sample", func(t *testing.T) {
 		// live.powerW is the ring's newest sample, and there is none yet.
 		// status.json is written from the very first good tick all the same.
