@@ -765,6 +765,22 @@ func identifyDish(s *dish.DishGetStatusResponse) dishIdent {
 	}
 }
 
+// buildUsage is the usage block of both status builders: today's bytes, and
+// the lifetime's, which is the completed days plus today. daily.json's
+// allTime is the completed-days ledger and stops at the last local midnight,
+// so published alone it left All-time standing still all day and reading
+// below Today. The sum is made here, in bytes, and rounded once — a consumer
+// adding the two published figures would round each first (0.006 + 0.006 GB
+// reads 0.02 instead of 0.01) — and daily.json keeps its format.
+func (d *daemon) buildUsage() usageStats {
+	return usageStats{
+		DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
+		UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
+		AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes+d.daily.DownBytes)/1e9, 2),
+		AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes+d.daily.UpBytes)/1e9, 2),
+	}
+}
+
 func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state, detail string) *statusFile {
 	di := s.GetDeviceInfo()
 	ident := identifyDish(s)
@@ -800,12 +816,7 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 			TotalOutageS: totalOut,
 			Count15m:     countOut,
 		},
-		Usage: usageStats{
-			DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
-			UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
-			AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes)/1e9, 2),
-			AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes)/1e9, 2),
-		},
+		Usage: d.buildUsage(),
 		Avail: availStats{
 			TodayPct:   pct(d.daily.OnlineS, d.daily.TotalS),
 			SessionPct: pct(d.sessionOnlineS, d.sessionS),
@@ -856,12 +867,7 @@ func (d *daemon) buildStatusFail(now time.Time, msg string) *statusFile {
 		}
 	}
 	sf.Dish.Dir = d.publishedDir() // set even before any answer: an adopted partition is being written
-	sf.Usage = usageStats{
-		DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
-		UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
-		AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes)/1e9, 2),
-		AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes)/1e9, 2),
-	}
+	sf.Usage = d.buildUsage()      // the same lifetime as a good tick: offline is not a new day
 	sf.Avail = availStats{
 		TodayPct:   pct(d.daily.OnlineS, d.daily.TotalS),
 		SessionPct: pct(d.sessionOnlineS, d.sessionS),
