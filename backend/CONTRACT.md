@@ -1,4 +1,4 @@
-# starlinkd ⇄ plugin contract (v5)
+# starlinkd ⇄ plugin contract (v6)
 
 Ground truth: live Starlink Mini, hw `mini1_panda_prod1`, fw `2026.09.08.mr86422`,
 API v43, gRPC `192.168.100.1:9200`, service `SpaceX.API.Device.Device/Handle`.
@@ -58,6 +58,23 @@ lookup runs on a settled clock with a failure backoff and dials IPv4 only.
 and loads are hardened. The failure-probe re-arm is bounded. The sections
 below carry each rule; "Security hardening" holds the full set.
 
+v6 (2026-11-30) amends v5, from two issues v1.7.0 left open (#10, #16).
+Two published values change meaning, each so a consumer can trust it
+without guessing. Power is published only when the dish meters it:
+`live.powerW` is omitted — not 0 — and hist.json's `powerW` is null
+throughout when the dish reports no `power_in` or none above 0, as
+hardware without the telemetry does; the daemon used to publish a flat
+0 W there, which no answering dish draws, and the panel showed it. And
+`usage.allTimeDownGB`/`allTimeUpGB` include today's bytes: they used to
+carry daily.json's completed-days ledger alone, which stands still all
+day and reads below Today. Not purely additive, then — two rules for
+consumers: a missing `live.powerW`, or an all-null `powerW`, means "no
+power metered", never 0 W; and all-time is complete as published, so
+nothing is to be added to it. daily.json is unchanged in format and
+behaviour — its `allTime` stays the completed-days ledger, taking today's
+bytes at the local-midnight roll, where the published all-time does not
+move — and every v5 bound stands as written.
+
 The daemon writes these files, all atomic (tmp+rename), dir
 `~/.local/state/starlinkd/` by default (see "State directory"; v4: daily.json
 and day-*.json live per dish in `dishes/<dish-id>/` there):
@@ -109,8 +126,23 @@ and day-*.json live per dish in `dishes/<dish-id>/` there):
   ≥1 Mbps count as active, the fastest 10% of those are trimmed, and ≥4 active
   samples are required; null when idle or stale (>60 s since the newest
   sample). Same math as the day store (below), so the bar readout, panel
-  stat, and Today chart agree. The bar's `typical` readout holds the last
-  value for 5 minutes across brief idle stretches.
+  stat, and Last 24h chart agree. The bar's `typical` readout holds the
+  last value for 5 minutes across brief idle stretches.
+- `live.powerW` (v6): published only when the dish meters power — its
+  newest history sample is above 0. The key is absent when the dish
+  reports no `power_in` or reports 0 W throughout (hardware without the
+  telemetry; a dish that is answering never draws 0 W), before the first
+  history sample, and on every failed tick (`ok:false`), whose `live`
+  block is the zero block. Absent means "not metered", never 0 W: a
+  consumer shows nothing there rather than 0.0 W.
+- `usage` (v6): `downGB`/`upGB` are today's bytes so far;
+  `allTimeDownGB`/`allTimeUpGB` are the lifetime's — the completed days
+  plus today — summed in bytes and rounded once. So All-time grows
+  live, is never below Today, equals Today from the first byte of a fresh
+  install, and does not move at the local-midnight roll, where Today
+  returns to 0. Good and failed ticks publish the same figures.
+  daily.json's `allTime` remains the completed-days ledger: the sum is
+  made here, by the daemon, and a consumer must not add today again.
 - `ok:false`: gRPC failing; `error` carries the last message. `state: OFFLINE`.
 - `link` (v2): off-network UI marker. `onStarlink:false` ⇒ the machine is
   provably elsewhere: the QML bar widget hides (ModuleSlot → 0 width, layout
@@ -168,7 +200,7 @@ and day-*.json live per dish in `dishes/<dish-id>/` there):
   "latencyMs":  [18.1, null, 18.3],   // newest LAST; null = dropped ping (sample dropRate==1)
   "downMbps":   [14.2, 13.9, 15.0],
   "upMbps":     [1.1, 0.9, 1.3],
-  "powerW":     [13.0, 16.8, 12.9],
+  "powerW":     [13.0, 16.8, 12.9],   // all null when the dish does not meter power (v6)
   "dropRate":   [0, 0, 1],
   "outages": [ { "cause": "BOOTING", "start": 1476462774, "durS": 112 } ],  // newest first, max 20
   "map": { "rows": 123, "cols": 123, "maxThetaDeg": 90.0,
@@ -182,6 +214,11 @@ and day-*.json live per dish in `dishes/<dish-id>/` there):
 
 All five series arrays have exactly `n` entries, oldest→newest, 1s apart.
 
+- `powerW` (v6): exactly `n` entries like every series, but null throughout
+  when the ring holds no sample above 0 — the dish reports no `power_in`
+  (null already, as before) or reports 0 W for every sample. Null means
+  "not metered", never 0 W. A metered dish's own 0 W sample, should one
+  occur, is published as the 0 it measured.
 - `map` (v5): rows and cols each 1..256, exactly rows·cols cells, each a
   finite raw value that rounds into [-1, 1] (0..1 per cell, -1 = no data).
   Anything else refuses the map whole and prints the reason on stderr
@@ -200,7 +237,9 @@ All five series arrays have exactly `n` entries, oldest→newest, 1s apart.
   "lastSeen": 1760000000,
   "allTime": { "downBytes": 8.72e11, "upBytes": 4.4e10 } }
 ```
-On date change: roll counters into `allTime`, zero today's. `lastSeen`
+On date change: roll counters into `allTime`, zero today's. `allTime` is the
+completed-days ledger: status.json's all-time figures add today's bytes to
+it themselves (v6), and this file is unchanged by that. `lastSeen`
 (2026-10-30) is the unix s of the last identity-verified good tick for this
 dish — the retention sweep's "connected" evidence (fail ticks never refresh
 it, so an adopted-but-unreachable dish ages out despite its daily.json
@@ -538,7 +577,9 @@ running as the same user.
 - `popPingDropRate` per-sample 0|1. latency for dropped samples → null.
 - `downlinkThroughputBps`/`uplinkThroughputBps` → ÷1e6 for Mbps.
 - `powerIn` watts (Mini-specific; may be absent on other hw → omit powerW arrays
-  keys? NO — always emit, fill nulls if RPC lacks them).
+  keys? NO — always emit, fill nulls if RPC lacks them; v6: all null, and
+  `live.powerW` omitted, when no sample in the ring is above 0 — hardware
+  that reports 0.0 W throughout does not meter power).
 - `outages[].startTimestampNs` string ns → unix seconds (÷1e9), `durationNs` → s.
 - `obstructionStats`: fractionObstructed, timeObstructed (s), validS, patchesValid.
 - `alerts` (DishAlerts): ~19 named booleans; emit every TRUE field.
