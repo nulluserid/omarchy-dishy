@@ -240,6 +240,16 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 			if ds := s.GetDeviceState(); ds != nil {
 				uptime, haveUp = ds.GetUptimeS(), true
 			}
+			// The live power figure follows the dish's latest accepted answer,
+			// not its cursor. One without a full powerIn ring leaves no reading,
+			// whether or not ingest() finds a new sample to apply below: an
+			// unchanged cursor returns before consume(), where this reset used
+			// to live. The ring keeps what it measured and turns null as it
+			// moves on; consume() takes the figure from the newest sample again
+			// as soon as an answer carries the ring.
+			if len(hh.GetPowerIn()) != ringSize {
+				d.lastPowerW = 0
+			}
 			res = d.ingest(hh, uptime, haveUp, now)
 			d.lastHist = now
 			// Bounded once, at ingestion: both consumers below see the same
@@ -544,11 +554,6 @@ func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now 
 		if p := d.arrays[aPow][newestSlot]; p != nil {
 			d.lastPowerW = *p // carried through phantoms, so never a fake 0
 		}
-	} else {
-		// No powerIn in this answer: the dish never reported power, or has
-		// stopped. The last reading is not a live one, so it is not held
-		// up as it; the ring goes null as it turns over.
-		d.lastPowerW = 0
 	}
 	if real {
 		d.lastSampleWall = now // freshness anchor for typicalDownNow

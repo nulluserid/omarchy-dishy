@@ -563,6 +563,59 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		}
 	})
 
+	t.Run("metered, then power_in stops at an unchanged cursor", func(t *testing.T) {
+		// The dish can answer again before its ring has moved on — no new
+		// sample, so ingest() has nothing to apply. That answer is still the
+		// dish's latest word on power, and it carries none: the live figure
+		// goes with it, not with the next sample. (The completion audit of
+		// v1.8.0: the reading used to survive this tick.)
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; !has || got != 13.5 {
+			t.Fatalf("live.powerW = %v while the dish reports power, want 13.5", got)
+		}
+		c.history.PowerIn = nil // the same history answer, cursor still 5
+		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
+		if d.lastNewest != 5 {
+			t.Fatalf("ring moved to %d, want the unchanged cursor 5 this case is about", d.lastNewest)
+		}
+		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("live.powerW = %v after power_in stopped at an unchanged cursor, want no key", got)
+		}
+	})
+
+	t.Run("power_in returns", func(t *testing.T) {
+		// Clearing the figure is not a latch: the next answer that carries
+		// the ring publishes its newest sample again — the new one, not the
+		// reading from before the gap.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		c.history = mkHist(7, []float32{20}, []float32{0})
+		c.history.PowerIn = nil
+		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("live.powerW = %v while power_in is absent, want no key", got)
+		}
+		c.history = mkHist(9, []float32{20}, []float32{0})
+		for i := range c.history.PowerIn {
+			c.history.PowerIn[i] = 20
+		}
+		d.goodTick(t0.Add(4*time.Second), c.status, false, true, 2*time.Second)
+		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; !has || got != float64(20) {
+			t.Fatalf("live.powerW = %v once power_in returns, want 20 (the new sample)", got)
+		}
+	})
+
 	t.Run("before the first history sample", func(t *testing.T) {
 		// live.powerW is the ring's newest sample, and there is none yet.
 		// status.json is written from the very first good tick all the same.
