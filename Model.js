@@ -420,7 +420,8 @@ function dateOffset(base, days) {
 // each the minute's downTyp when num() gives a finite number above zero,
 // and null otherwise: a minute without data, one not in its file yet, a
 // day file that is missing. curMinute is floored and clamped into the
-// day (anything that is not a number reads as 0), and a day that is
+// day (it goes through num(): a numeric string or boolean is converted,
+// anything that is not a finite number reads as 0), and a day that is
 // missing or has no minutes array reads as no data at all, so the result
 // is DAY_MINUTES entries for every input. "Now" always sits at the right
 // edge: the plot does not blank at local midnight, the window slides.
