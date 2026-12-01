@@ -100,11 +100,14 @@ clearance low on one side, clear sky elsewhere. Stow, Unstow and Reboot from
 the panel are answered with success and logged; they do not change the
 scenario. To switch, run `down` and `up` again with another `SCENARIO`.
 
-The seed writes what a daemon that had been running all day would have by now:
-today's minute-by-minute history (the daemon itself backfills the newest 15
-minutes from the dish's ring), `daily.json`, `events.jsonl` for today's
-outages, and a `config.json` whose target is the fake dish. It only ever
-writes into an empty directory, with mode 0600 for files and 0700 for
+The seed writes what a daemon that had been running since yesterday would have
+by now: yesterday's minute-by-minute history, whole — 1440 minutes, `lastTs`
+the last second of yesterday — and today's (the daemon itself backfills the
+newest 15 minutes from the dish's ring), `daily.json`, `events.jsonl` for
+today's outages, and a `config.json` whose target is the fake dish. Yesterday's
+file is there for the panel's Last 24h chart, which then has a full window at
+any hour; the daemon itself never reads it, and its bytes are not today's. It
+only ever writes into an empty directory, with mode 0600 for files and 0700 for
 directories.
 
 ## Privacy rule

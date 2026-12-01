@@ -111,7 +111,10 @@ type liveStats struct {
 	LatencyMs float64 `json:"latencyMs"`
 	DownMbps  float64 `json:"downMbps"`
 	UpMbps    float64 `json:"upMbps"`
-	PowerW    float64 `json:"powerW"`
+	// PowerW is published only when the dish meters power: absent when it
+	// reports none, or 0 W throughout, and before the first history sample
+	// (CONTRACT.md v6).
+	PowerW *float64 `json:"powerW,omitempty"`
 	// TypicalDownMbps is the last minute's typical ACTIVE downlink (idle
 	// floor, fastest 10% trimmed) — null when too few active samples.
 	TypicalDownMbps *float64 `json:"typicalDownMbps,omitempty"`

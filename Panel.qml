@@ -105,49 +105,89 @@ Panel {
   }
 
   // day-YYYYMMDD.json: per-minute day aggregates, read only while open;
-  // null = unreadable/missing/oversize (empty Today graph).
-  // Lives in the current dish's partition (CONTRACT.md v4): the daemon's
-  // own `dish.dir` names it (Model.dishDir), which during an identity switch
-  // is the current dish's partition, not the pending id's. Only older
-  // daemons lack the field; they get the sanitized id as a fallback.
-  // The stamp re-binds at local midnight; the path follows the dish.
+  // null = missing, unreadable, oversize, or not a day file of the day
+  // asked for (Model.validDay) — then that day reads as no data.
+  // The Last 24h plot is a trailing window with "now" at its right edge
+  // (Model.rolling24h): the minutes after "now" from yesterday's file,
+  // then today's up to "now". So two day files are read — today's on
+  // every reload, yesterday's from the cache below.
+  // The files live in the current dish's partition (CONTRACT.md v4): the
+  // daemon's own `dish.dir` names it (Model.dishDir), which during an
+  // identity switch is the current dish's partition, not the pending
+  // id's. Only older daemons lack the field; they get the sanitized id as
+  // a fallback. With no dish known there is no partition to name, and the
+  // paths stay empty: a ≤ v1.2 top-level day file may be another dish's.
+  // The stamps re-bind at local midnight; the paths follow the dish.
   property var dayData: null
+  // Yesterday's file, parsed once per path. The daemon writes its final
+  // version — the last minute closed out — on its first sample after
+  // midnight, up to a minute later with the panel closed. So it is read on
+  // a path change (the opening tick, a dish switch, midnight) and again
+  // while the day is under two minutes old, and kept the rest of the day:
+  // a 2 s reload parses one day file, not two.
+  property var prevDayData: null
+  property string prevDayLoadedPath: ""
+  // Each day's two names: the stamp in its file name, and the `date` its
+  // file must carry. reloadDay takes both days from one clock reading;
+  // yesterday is one calendar day back (Model.dateOffset), which is not
+  // always 24 hours back.
   property string dayStamp: Qt.formatDateTime(new Date(), "yyyyMMdd")
-  readonly property string dayPath: {
+  property string dayIso: Qt.formatDateTime(new Date(), "yyyy-MM-dd")
+  property string prevDayStamp: Qt.formatDateTime(Model.dateOffset(new Date(), -1), "yyyyMMdd")
+  property string prevDayIso: Qt.formatDateTime(Model.dateOffset(new Date(), -1), "yyyy-MM-dd")
+  readonly property string dayBase: {
     var dir = Model.dishDir(s)
-    return root.stateDir + (dir !== "" ? "/dishes/" + dir : "")
-      + "/day-" + root.dayStamp + ".json"
+    return dir === "" ? "" : root.stateDir + "/dishes/" + dir + "/day-"
+  }
+  readonly property string dayPath: root.dayBase === "" ? "" : root.dayBase + root.dayStamp + ".json"
+  readonly property string prevDayPath: root.dayBase === "" ? "" : root.dayBase + root.prevDayStamp + ".json"
+  // One day file as the plot reads it, or null. Bounded and shape-checked:
+  // one past its ceiling is dropped before the parse, and one whose minutes
+  // are not a day's — or whose date is not the day asked for — after it;
+  // both as missing, so the loops over it scale with the day, never with
+  // the file.
+  function readDay(file, iso) {
+    try {
+      file.reload()
+      return Model.validDay(Model.parseBounded(file.text(), Model.MAX_DAY_CHARS), iso)
+    } catch (e) {
+      return null
+    }
   }
   function reloadDay() {
-    root.dayStamp = Qt.formatDateTime(new Date(), "yyyyMMdd")
-    try {
-      dayFile.reload()
-      root.dayData = Model.parseBounded(dayFile.text(), Model.MAX_DAY_CHARS)
-    } catch (e) {
-      root.dayData = null
-    }
+    // One clock reading names today, yesterday and the window's last
+    // minute: separate ones could straddle a midnight between naming a
+    // file and indexing into it.
     var now = new Date()
-    var next = Model.dayAxis(root.dayData, now.getHours() * 60 + now.getMinutes())
+    var yesterday = Model.dateOffset(now, -1)
+    root.dayStamp = Qt.formatDateTime(now, "yyyyMMdd")
+    root.dayIso = Qt.formatDateTime(now, "yyyy-MM-dd")
+    root.prevDayStamp = Qt.formatDateTime(yesterday, "yyyyMMdd")
+    root.prevDayIso = Qt.formatDateTime(yesterday, "yyyy-MM-dd")
+    var cur = now.getHours() * 60 + now.getMinutes()
+    // Yesterday: read when its path is new to the panel, or while the day
+    // is under two minutes old; with no path there is nothing to keep.
+    var prevPath = root.prevDayPath
+    if (prevPath === "" || root.prevDayLoadedPath !== prevPath || cur < 2) {
+      root.prevDayData = prevPath !== "" ? root.readDay(prevDayFile, root.prevDayIso) : null
+      root.prevDayLoadedPath = prevPath
+    }
+    root.dayData = root.dayPath !== "" ? root.readDay(dayFile, root.dayIso) : null
+    var next = Model.rolling24h(root.prevDayData, root.dayData, cur)
     if (!Model.sameSeries(root.daySeries, next)) root.daySeries = next
   }
 
-  // Today's typical-down series on the day's fixed axis (Model.dayAxis): one
-  // entry per minute of the day, null for a minute without data and for every
-  // minute still to come, so "now" sits at its place in the day and the plot
-  // does not look cut off in the morning. It is replaced only when its
-  // content differs (Model.sameSeries): the Canvas repaints on a real change
-  // and not on every 2 s reload, whose parse yields a fresh, identical file.
+  // The last 24 hours of typical downlink, one entry per minute with "now"
+  // at the right end (Model.rolling24h); null is a gap — a minute without
+  // data, or a day file that is missing. It is replaced only when its
+  // content differs (Model.sameSeries): the Canvas repaints on a real
+  // change — the daemon's write of the minute in progress, the window
+  // sliding at a minute boundary — and not on every 2 s reload, whose
+  // parse yields a fresh, identical series.
   property var daySeries: []
 
-  // Today's peak typical, for the section value line.
-  readonly property var dayPeak: {
-    var peak = null
-    var a = root.daySeries
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] !== null && (peak === null || a[i] > peak)) peak = a[i]
-    }
-    return peak
-  }
+  // The window's average and peak, for the section's value line.
+  readonly property var dayStats: Model.seriesStats(root.daySeries)
 
   // Dish controls (dial-on-demand CLI). Each button needs an inline
   // two-step confirm before anything is spawned; nothing auto-fires.
@@ -192,6 +232,11 @@ Panel {
     root.controller.hide()
     root.h = null
     root.map = null
+    // Day files are parsed only while open. Yesterday's cached parse goes
+    // with its path, so reopening reads it afresh.
+    root.dayData = null
+    root.prevDayData = null
+    root.prevDayLoadedPath = ""
     root.ctlResult = ""
     root.armedAction = ""
   }
@@ -237,11 +282,11 @@ Panel {
     return m
   }
 
-  readonly property bool hasPower: {
-    var p = h ? h.powerW : []
-    for (var i = 0; i < p.length; i++) if (p[i] !== null && p[i] !== undefined) return true
-    return false
-  }
+  // Whether the dish meters power — hist.json has a sample above zero
+  // (Model.hasPower). False hides the Power block and the chart beside it
+  // takes the whole row, on an unmetered dish whatever daemon writes the
+  // file: one since v1.8.0 publishes nulls, one before it zeros.
+  readonly property bool hasPower: Model.hasPower(root.h)
 
   KeyboardPanel {
     id: panel
@@ -429,7 +474,7 @@ Panel {
           // Each plot spans at least its unit's floor and auto-scales for
           // peaks above it: 50 ms of latency; 100 Mbps of downlink, the order
           // of a healthy Starlink link, so an idle one sits low instead of
-          // filling the plot; over the day 100 Mbps; and 60 W.
+          // filling the plot; over the last 24 hours 100 Mbps; and 60 W.
           Row {
             width: parent.width
             spacing: Style.space(10)
@@ -574,15 +619,17 @@ Panel {
             }
           }
 
-          // ---- Today | Power grid ----
+          // ---- Last 24h | Power grid ----
           Row {
             width: parent.width
             spacing: Style.space(10)
 
             GraphSection {
               width: root.hasPower ? (parent.width - parent.spacing) / 2 : parent.width
-              title: "Today"
-              valueText: root.dayPeak !== null ? "peak " + Model.fmtMbps(root.dayPeak) : "—"
+              title: "Last 24h"
+              // The window's average and peak (Model.fmtDaySummary), or a
+              // dash. The live rate is the throughput header's, not here too.
+              valueText: Model.fmtDaySummary(root.dayStats)
               series: root.daySeries
               autoScale: true
               maxValue: 100
@@ -593,7 +640,10 @@ Panel {
               visible: root.hasPower
               width: (parent.width - parent.spacing) / 2
               title: "Power"
-              valueText: Model.fmtW(root.hasData && s.live ? s.live.powerW : null)
+              // A reading above zero only: an unmetered dish is a dash, never
+              // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
+              valueText: Model.fmtW(root.hasData && s.live && Model.num(s.live.powerW) > 0
+                ? s.live.powerW : null)
               series: Model.decimate(h ? h.powerW : [], width)
               autoScale: true
               maxValue: 60
@@ -882,12 +932,20 @@ Panel {
     command: []
   }
 
-  // Neither read here logs a failure: a missing file is normal — hist.json
-  // until the daemon's first dashboard-open tick, a day file until the first
-  // minute of the day has been written — and Quickshell would log a load
-  // error on every such reload.
+  // No read here logs a failure: a missing file is normal — hist.json
+  // until the daemon's first dashboard-open tick, today's day file until
+  // the first minute of the day has been written, yesterday's on a fresh
+  // install — and Quickshell would log a load error on every such reload.
   FileView { id: histFile; path: root.stateDir + "/hist.json"; blockLoading: true; printErrors: false }
-  FileView { id: dayFile; path: root.dayPath; blockLoading: true; printErrors: false }
+  // The day files are read as the bar widget reads status.json (its "One
+  // status reader per source"): preload off and blockAllReads on, so a
+  // reload()+text() pair is one synchronous read of the file as it is now,
+  // and an empty path is no read at all. On preload and blockLoading alone
+  // a path change — midnight, a dish switch — went on serving the previous
+  // file's text until an async read landed: the reload right after it
+  // parsed the other day's file, which validDay refuses, for a tick.
+  FileView { id: dayFile; path: root.dayPath; preload: false; blockAllReads: true; printErrors: false }
+  FileView { id: prevDayFile; path: root.prevDayPath; preload: false; blockAllReads: true; printErrors: false }
 
   Process {
     id: ctl
@@ -969,8 +1027,14 @@ Panel {
 
       Text {
         id: gsValue
+        // Bounded by the title on the left: a value longer than the rest
+        // of the row ends there, elided, instead of running over it.
+        anchors.left: gsTitle.right
+        anchors.leftMargin: Style.space(8)
         anchors.right: parent.right
         anchors.baseline: gsTitle.baseline
+        horizontalAlignment: Text.AlignRight
+        elide: Text.ElideRight
         text: gs.valueText
         textFormat: Text.PlainText
         color: root.fg

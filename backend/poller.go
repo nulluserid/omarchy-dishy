@@ -240,6 +240,16 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 			if ds := s.GetDeviceState(); ds != nil {
 				uptime, haveUp = ds.GetUptimeS(), true
 			}
+			// The live power figure follows the dish's latest accepted answer,
+			// not its cursor. One without a full powerIn ring leaves no reading,
+			// whether or not ingest() finds a new sample to apply below: an
+			// unchanged cursor returns from ingest() before consume() runs.
+			// The ring keeps what it measured and turns null as it moves on;
+			// ingest() takes the figure from the ring's newest slot again as
+			// soon as an answer carries the ring, moved cursor or not.
+			if len(hh.GetPowerIn()) != ringSize {
+				d.lastPowerW = 0
+			}
 			res = d.ingest(hh, uptime, haveUp, now)
 			d.lastHist = now
 			// Bounded once, at ingestion: both consumers below see the same
@@ -416,7 +426,8 @@ type ingestResult struct {
 // cursor wrapping from an actual reset. On the first tick (and after a
 // reboot) the whole ring is consumed so graphs are immediately complete;
 // usage counters are gated per-sample by wall time (see consume) so a
-// restart never re-counts the overlap.
+// restart never re-counts the overlap. An unchanged cursor applies nothing,
+// but the live power figure still follows the answer (takeLivePower).
 func (d *daemon) ingest(h *dish.DishGetHistoryResponse, uptime uint64, haveUptime bool, now time.Time) ingestResult {
 	cur := h.GetCurrent()
 	if !d.sampled {
@@ -450,6 +461,10 @@ func (d *daemon) ingest(h *dish.DishGetHistoryResponse, uptime uint64, haveUptim
 	d.prevCur = cur
 	d.markUptime(uptime, haveUptime)
 	if count == 0 {
+		// Nothing new to apply, but the answer is still the dish's latest
+		// word on power: the figure follows the ring's newest slot, which
+		// holds the same sample as before.
+		d.takeLivePower(h, int(cur))
 		return ingestResult{}
 	}
 	return d.consume(h, count, int(cur), now)
@@ -539,12 +554,7 @@ func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now 
 				d.arrays[aLat][slot], float64(drop[slot]), d.arrays[aPow][slot])
 		}
 	}
-	newestSlot := ((newest % ringSize) + ringSize) % ringSize
-	if hasPow {
-		if p := d.arrays[aPow][newestSlot]; p != nil {
-			d.lastPowerW = *p // carried through phantoms, so never a fake 0
-		}
-	}
+	d.takeLivePower(h, newest)
 	if real {
 		d.lastSampleWall = now // freshness anchor for typicalDownNow
 	}
@@ -552,6 +562,24 @@ func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now 
 	d.hasHist = true
 	d.lastNewest = newest
 	return res
+}
+
+// takeLivePower makes the live power figure follow one accepted history
+// answer whose samples have been applied — all of them in consume(), or
+// none because the cursor had not moved. An answer with the full powerIn
+// ring sets the figure to the ring's newest slot: the sample that answer
+// ended with, a phantom's carried from the one before it, so never a fake
+// 0 W. A 0 W sample sets 0, and nothing is published for it. A null slot
+// leaves the figure as it is: there is no reading in it. An answer without
+// the ring has nothing to take here; goodTick clears the figure for it.
+func (d *daemon) takeLivePower(h *dish.DishGetHistoryResponse, newest int) {
+	if len(h.GetPowerIn()) != ringSize {
+		return
+	}
+	newestSlot := ((newest % ringSize) + ringSize) % ringSize
+	if p := d.arrays[aPow][newestSlot]; p != nil {
+		d.lastPowerW = *p
+	}
 }
 
 func pf(v float64, n int) *float64 {
@@ -765,12 +793,36 @@ func identifyDish(s *dish.DishGetStatusResponse) dishIdent {
 	}
 }
 
+// buildUsage is the usage block of both status builders: today's bytes, and
+// the lifetime's, which is the completed days plus today. daily.json's
+// allTime is the completed-days ledger and stops at the last local midnight,
+// so published alone it left All-time standing still all day and reading
+// below Today. The sum is made here, in bytes, and rounded once — a consumer
+// adding the two published figures would round each first (0.006 + 0.006 GB
+// reads 0.02 instead of 0.01) — and daily.json keeps its format.
+func (d *daemon) buildUsage() usageStats {
+	return usageStats{
+		DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
+		UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
+		AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes+d.daily.DownBytes)/1e9, 2),
+		AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes+d.daily.UpBytes)/1e9, 2),
+	}
+}
+
 func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state, detail string) *statusFile {
 	di := s.GetDeviceInfo()
 	ident := identifyDish(s)
 	o := s.GetObstructionStats()
 	totalOut, countOut := outagesInWindow(d.lastOutages, now.Unix(), 15*60)
 	p50, p95, mean := latStats(d.arrays[aLat], 300)
+	// Power is published only when the dish meters it. Hardware that does
+	// not answers with no powerIn or with 0.0 W for every sample, which a
+	// running dish never draws: either way there is nothing to show, and
+	// a published 0 was read as a real "0.0 W" (#10).
+	var livePower *float64
+	if d.lastPowerW > 0 {
+		livePower = pf(d.lastPowerW, 1)
+	}
 
 	sf := &statusFile{
 		Ts: now.Unix(),
@@ -790,7 +842,7 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 			LatencyMs: round(float64(s.GetPopPingLatencyMs()), 1),
 			DownMbps:  round(float64(s.GetDownlinkThroughputBps())/1e6, 2),
 			UpMbps:    round(float64(s.GetUplinkThroughputBps())/1e6, 2),
-			PowerW:    round(d.lastPowerW, 1),
+			PowerW:    livePower,
 
 			TypicalDownMbps: typicalDownNow(&d.arrays, d.lastNewest, d.lastSampleWall, now),
 		},
@@ -800,12 +852,7 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 			TotalOutageS: totalOut,
 			Count15m:     countOut,
 		},
-		Usage: usageStats{
-			DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
-			UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
-			AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes)/1e9, 2),
-			AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes)/1e9, 2),
-		},
+		Usage: d.buildUsage(),
 		Avail: availStats{
 			TodayPct:   pct(d.daily.OnlineS, d.daily.TotalS),
 			SessionPct: pct(d.sessionOnlineS, d.sessionS),
@@ -856,12 +903,7 @@ func (d *daemon) buildStatusFail(now time.Time, msg string) *statusFile {
 		}
 	}
 	sf.Dish.Dir = d.publishedDir() // set even before any answer: an adopted partition is being written
-	sf.Usage = usageStats{
-		DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
-		UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
-		AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes)/1e9, 2),
-		AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes)/1e9, 2),
-	}
+	sf.Usage = d.buildUsage()      // the same lifetime as a good tick: offline is not a new day
 	sf.Avail = availStats{
 		TodayPct:   pct(d.daily.OnlineS, d.daily.TotalS),
 		SessionPct: pct(d.sessionOnlineS, d.sessionS),
@@ -872,6 +914,18 @@ func (d *daemon) buildStatusFail(now time.Time, msg string) *statusFile {
 		sf.Geo = &g
 	}
 	return sf
+}
+
+// ringHasPositive reports whether a holds a positive sample, the mark of a
+// dish that meters power. One that does not fills the ring with nils (no
+// powerIn in the answer) or with real zeros, and neither is a reading.
+func ringHasPositive(a []*float64) bool {
+	for _, v := range a {
+		if v != nil && *v > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // buildHist emits the ring time-ordered (oldest→newest, per CONTRACT): the
@@ -891,6 +945,14 @@ func (d *daemon) buildHist(now time.Time) *histFile {
 		}
 		return out
 	}
+	// powerW keeps its n entries like every series — the consumer refuses
+	// a hist.json whose series differ in length — but is null throughout
+	// when the ring holds no positive sample: an unmetered dish's flat line
+	// of zeros was drawn as a real 0 W trace (#10).
+	power := make([]*float64, ringSize)
+	if ringHasPositive(d.arrays[aPow]) {
+		power = rotated(d.arrays[aPow])
+	}
 	return &histFile{
 		Ts:        now.Unix(),
 		N:         ringSize,
@@ -898,7 +960,7 @@ func (d *daemon) buildHist(now time.Time) *histFile {
 		LatencyMs: rotated(d.arrays[aLat]),
 		DownMbps:  rotated(d.arrays[aDown]),
 		UpMbps:    rotated(d.arrays[aUp]),
-		PowerW:    rotated(d.arrays[aPow]),
+		PowerW:    power,
 		DropRate:  rotated(d.arrays[aDrop]),
 		Outages:   outs,
 		Map:       d.mapData,

@@ -40,7 +40,7 @@ var MAX_ALERTS = 64
 var MAX_ROW_LABELS = 3
 
 // The satellite glyph the bar widget and the panel's header share.
-var GLYPH = "\udb86\udc80"  // nf-md-satellite_uplink
+var GLYPH = "\udb82\udd09"  // nf-md-satellite_uplink (U+F0909)
 
 function parse(text) {
   try {
@@ -197,9 +197,15 @@ function fmtMs(v) {
   return n === null ? "—" : Math.round(n) + " ms"
 }
 
+// A throughput in Mbps as the panel prints it, without its unit: no
+// decimals from 100 up, one below.
+function mbpsText(n) {
+  return n >= 100 ? n.toFixed(0) : n.toFixed(1)
+}
+
 function fmtMbps(v) {
   var n = num(v)
-  return n === null ? "—" : (n >= 100 ? n.toFixed(0) : n.toFixed(1)) + " Mbps"
+  return n === null ? "—" : mbpsText(n) + " Mbps"
 }
 
 function fmtW(v) {
@@ -313,6 +319,23 @@ function validHist(h) {
   return h
 }
 
+// Whether hist.json carries a power reading: its powerW is an array with
+// at least one entry that is a finite number above zero. Not every dish
+// reports power_in, and on one that does not every sample is 0 — a dish
+// answering gRPC never draws 0 W. Since v1.8.0 the daemon publishes that
+// ring as nulls and omits live.powerW; this also refuses the zeros a
+// v1.7.0 daemon still writes, so the panel leaves its Power section out
+// instead of plotting a flat line at 0 W, whatever daemon is running.
+function hasPower(hist) {
+  var p = hist && Array.isArray(hist.powerW) ? hist.powerW : null
+  if (!p) return false
+  for (var i = 0; i < p.length; i++) {
+    var v = num(p[i])
+    if (v !== null && v > 0) return true
+  }
+  return false
+}
+
 // hist.json `map` as ObsMap draws it — {rows, cols, maxThetaDeg, snr} with
 // rows/cols integers in 1..MAX_MAP_DIM and snr exactly rows*cols finite
 // values in [-1, 1] — or null. maxThetaDeg is the map's own finite number,
@@ -352,24 +375,100 @@ function sameMap(a, b) {
   return true
 }
 
-// Minutes in the day file's fixed axis (CONTRACT.md "day-YYYYMMDD.json").
+// Minutes in a day file (CONTRACT.md "day-YYYYMMDD.json"): its `minutes`
+// has exactly this many entries, indexed by minute-of-day — and so has the
+// last-24-hours window the panel plots (rolling24h).
 var DAY_MINUTES = 1440
 
-// A day file's typical-down series on a fixed 24-hour axis: one entry per
-// minute of the day in minute-of-day order — null for a minute without data
-// and for every minute after `now` (the minute of the day), which the daemon
-// has not written yet. So "now" sits at its place in the day and the plot
-// does not look cut off in the morning. The file's own layout does not
-// change: this reads it exactly as the growing plot did.
-function dayAxis(dayData, now) {
-  var out = []
-  var m = dayData && dayData.minutes ? dayData.minutes : []
-  var last = Math.min(Math.max(0, Math.floor(num(now, 0))), DAY_MINUTES - 1)
-  for (var i = 0; i < DAY_MINUTES; i++) {
-    var v = i <= last && i < m.length ? m[i] : null
-    out.push(v && v.downTyp ? v.downTyp : null)
+// A day file after parseBounded, or null when its shape is off: a plain
+// object whose minutes is an array of exactly DAY_MINUTES entries — each a
+// minute without data (null, or an object with no downTyp) or an object
+// whose downTyp is a finite number — and whose date is expectedDate when
+// one is given. The panel names the day it asks for, so a file of another
+// day is refused: name and content must agree. Only downTyp is checked,
+// as it is all the panel reads from a day file. The panel walks the file
+// on every 2 s reload, so it must scale with the day and never with the
+// file: a tampered one degrades exactly like an unreadable one.
+function validDay(doc, expectedDate) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null
+  var m = doc.minutes
+  if (!Array.isArray(m) || m.length !== DAY_MINUTES) return null
+  for (var i = 0; i < m.length; i++) {
+    var minute = m[i]
+    if (minute === null || minute === undefined) continue
+    if (!minute || typeof minute !== "object" || Array.isArray(minute)) return null
+    var v = minute.downTyp
+    if (v !== undefined && v !== null && (typeof v !== "number" || !isFinite(v))) return null
   }
+  if (typeof expectedDate === "string" && expectedDate !== "" && doc.date !== expectedDate) return null
+  return doc
+}
+
+// The local calendar day `days` away from the Date `base`, as a new Date
+// (base is left alone). setDate on a clone is calendar arithmetic and
+// crosses a DST change as one day; taking 86,400,000 ms off is not, and
+// in the small hours after a short day it lands on the wrong date.
+function dateOffset(base, days) {
+  var d = new Date(base.getTime())
+  d.setDate(d.getDate() + days)
+  return d
+}
+
+// The last 24 hours of typical downlink as the panel plots it: exactly
+// DAY_MINUTES entries with "now" at the right end — the day before's
+// minutes curMinute + 1 … 1439, then the current day's 0 … curMinute —
+// each the minute's downTyp when num() gives a finite number above zero,
+// and null otherwise: a minute without data, one not in its file yet, a
+// day file that is missing. curMinute is floored and clamped into the
+// day (it goes through num(): a numeric string or boolean is converted,
+// anything that is not a finite number reads as 0), and a day that is
+// missing or has no minutes array reads as no data at all, so the result
+// is DAY_MINUTES entries for every input. "Now" always sits at the right
+// edge: the plot does not blank at local midnight, the window slides.
+function rolling24h(prevDay, todayDay, curMinute) {
+  var last = Math.min(DAY_MINUTES - 1, Math.max(0, Math.floor(num(curMinute, 0))))
+  var prev = prevDay && Array.isArray(prevDay.minutes) ? prevDay.minutes : []
+  var today = todayDay && Array.isArray(todayDay.minutes) ? todayDay.minutes : []
+  var out = []
+  for (var i = last + 1; i < DAY_MINUTES; i++) out.push(minuteTyp(prev[i]))
+  for (var j = 0; j <= last; j++) out.push(minuteTyp(today[j]))
   return out
+}
+
+// A minute record's typical downlink, or null — the gap — without a
+// record or without a usable value in it.
+function minuteTyp(minute) {
+  var n = minute ? num(minute.downTyp) : null
+  return n !== null && n > 0 ? n : null
+}
+
+// The average and the peak of a series, over the entries that are finite
+// numbers, in one pass — the summary the Last 24h header gives its
+// window — or both null when there is no such entry.
+function seriesStats(values) {
+  var sum = 0, count = 0, peak = null
+  if (values) for (var i = 0; i < values.length; i++) {
+    var n = num(values[i])
+    if (n === null) continue
+    sum += n
+    count++
+    if (peak === null || n > peak) peak = n
+  }
+  return { avg: count ? sum / count : null, peak: peak }
+}
+
+// The Last 24h header's value line, as seriesStats gives it: the window's
+// average and peak, each a number as fmtMbps prints one and the unit once
+// at the end — "avg 84.2 · peak 133 Mbps" — as the latency header prints
+// "p50 25 · p95 28 ms". A window with nothing to summarize is a dash.
+function fmtDaySummary(stats) {
+  var avg = stats ? num(stats.avg) : null
+  var peak = stats ? num(stats.peak) : null
+  if (avg === null && peak === null) return "—"
+  var parts = []
+  if (avg !== null) parts.push("avg " + mbpsText(avg))
+  if (peak !== null) parts.push("peak " + mbpsText(peak))
+  return parts.join(" · ") + " Mbps"
 }
 
 // True when two series draw the same line: equal length and element-wise
@@ -493,6 +592,9 @@ function summary(status) {
   if (live.latencyMs !== null && live.latencyMs !== undefined) parts.push(fmtMs(live.latencyMs))
   if (live.downMbps !== null && live.downMbps !== undefined)
     parts.push("↓" + fmtMbps(live.downMbps) + " ↑" + fmtMbps(live.upMbps))
-  if (live.powerW !== null && live.powerW !== undefined) parts.push(fmtW(live.powerW))
+  // Power only when the dish meters it: an unmetered one has no reading
+  // (v1.8.0 omits it; a v1.7.0 daemon wrote 0), and that is no "0.0 W".
+  var pw = num(live.powerW)
+  if (pw !== null && pw > 0) parts.push(fmtW(pw))
   return parts.join("  ·  ")
 }
