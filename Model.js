@@ -313,6 +313,23 @@ function validHist(h) {
   return h
 }
 
+// Whether hist.json carries a power reading: its powerW is an array with
+// at least one entry that is a finite number above zero. Not every dish
+// reports power_in, and on one that does not every sample is 0 — a dish
+// answering gRPC never draws 0 W. Since v1.8.0 the daemon publishes that
+// ring as nulls and omits live.powerW; this also refuses the zeros a
+// v1.7.0 daemon still writes, so the panel leaves its Power section out
+// instead of plotting a flat line at 0 W, whatever daemon is running.
+function hasPower(hist) {
+  var p = hist && Array.isArray(hist.powerW) ? hist.powerW : null
+  if (!p) return false
+  for (var i = 0; i < p.length; i++) {
+    var v = num(p[i])
+    if (v !== null && v > 0) return true
+  }
+  return false
+}
+
 // hist.json `map` as ObsMap draws it — {rows, cols, maxThetaDeg, snr} with
 // rows/cols integers in 1..MAX_MAP_DIM and snr exactly rows*cols finite
 // values in [-1, 1] — or null. maxThetaDeg is the map's own finite number,
@@ -493,6 +510,9 @@ function summary(status) {
   if (live.latencyMs !== null && live.latencyMs !== undefined) parts.push(fmtMs(live.latencyMs))
   if (live.downMbps !== null && live.downMbps !== undefined)
     parts.push("↓" + fmtMbps(live.downMbps) + " ↑" + fmtMbps(live.upMbps))
-  if (live.powerW !== null && live.powerW !== undefined) parts.push(fmtW(live.powerW))
+  // Power only when the dish meters it: an unmetered one has no reading
+  // (v1.8.0 omits it; a v1.7.0 daemon wrote 0), and that is no "0.0 W".
+  var pw = num(live.powerW)
+  if (pw !== null && pw > 0) parts.push(fmtW(pw))
   return parts.join("  ·  ")
 }

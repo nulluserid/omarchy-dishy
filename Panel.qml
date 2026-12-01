@@ -237,11 +237,11 @@ Panel {
     return m
   }
 
-  readonly property bool hasPower: {
-    var p = h ? h.powerW : []
-    for (var i = 0; i < p.length; i++) if (p[i] !== null && p[i] !== undefined) return true
-    return false
-  }
+  // Whether the dish meters power — hist.json has a sample above zero
+  // (Model.hasPower). False hides the Power block and the chart beside it
+  // takes the whole row, on an unmetered dish whatever daemon writes the
+  // file: one since v1.8.0 publishes nulls, one before it zeros.
+  readonly property bool hasPower: Model.hasPower(root.h)
 
   KeyboardPanel {
     id: panel
@@ -593,7 +593,10 @@ Panel {
               visible: root.hasPower
               width: (parent.width - parent.spacing) / 2
               title: "Power"
-              valueText: Model.fmtW(root.hasData && s.live ? s.live.powerW : null)
+              // A reading above zero only: an unmetered dish is a dash, never
+              // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
+              valueText: Model.fmtW(root.hasData && s.live && Model.num(s.live.powerW) > 0
+                ? s.live.powerW : null)
               series: Model.decimate(h ? h.powerW : [], width)
               autoScale: true
               maxValue: 60
