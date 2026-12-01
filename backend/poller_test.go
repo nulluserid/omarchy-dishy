@@ -465,6 +465,113 @@ func TestUsageAllTimeIncludesToday(t *testing.T) {
 	})
 }
 
+func TestUnmeteredPowerOmitted(t *testing.T) {
+	// Not every dish meters power: starlink-grpc-tools documents that
+	// unsupported hardware answers 0.0 throughout, and an answer may carry
+	// no power_in at all. The daemon published both as a reading — 0 W in
+	// status.json, a flat line of 0 in hist.json — and the panel showed
+	// "Power 0.0 W" (#10). A dish that answers draws power and never 0 W,
+	// so power is published only when a sample says it is metered. hist.json's
+	// powerW keeps its n entries either way: the consumer refuses a file
+	// whose series differ in length.
+	for _, tc := range []struct {
+		name     string
+		mutate   func(h *dish.DishGetHistoryResponse)
+		wantLive float64 // live.powerW; 0 means the key must be absent
+		nulls    int     // hist.powerW entries that are null
+		zeros    int     // entries that are a real 0 W
+		zeroAt   int     // where in the time-ordered series that zero sits
+	}{
+		{"power_in all zero", func(h *dish.DishGetHistoryResponse) {
+			for i := range h.PowerIn {
+				h.PowerIn[i] = 0
+			}
+		}, 0, ringSize, 0, -1},
+		{"power_in absent", func(h *dish.DishGetHistoryResponse) { h.PowerIn = nil },
+			0, ringSize, 0, -1},
+		{"metered", func(*dish.DishGetHistoryResponse) {}, 13.5, 0, 0, -1},
+		// A metered dish's own 0 W sample is a reading and stays in the
+		// series, where its sample is in time order: slot 400 is entry
+		// (400 + 899 - 5) mod 900 with the cursor at 5.
+		{"metered, one real zero", func(h *dish.DishGetHistoryResponse) { h.PowerIn[400] = 0 },
+			13.5, 0, 1, 394},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := mkStub()
+			tc.mutate(c.history)
+			d := newDaemon(config{
+				interval: 2 * time.Second, idleInterval: 10 * time.Second,
+				idleHistInterval: time.Minute, mapInterval: time.Minute,
+				geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
+			}, c)
+			d.startWall = t0.Add(-time.Hour)
+			d.goodTick(t0, c.status, true, true, 2*time.Second) // active: hist.json is written
+
+			raw := readFile(t, filepath.Join(dir, "status.json"))
+			live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+			got, has := live["powerW"]
+			switch {
+			case tc.wantLive == 0 && (has || strings.Contains(raw, "powerW")):
+				t.Fatalf("a dish that does not meter power is published as %v: %s", got, raw)
+			case tc.wantLive != 0 && (!has || got != tc.wantLive):
+				t.Fatalf("live.powerW = %v, want %v", got, tc.wantLive)
+			}
+
+			series, _ := readJSON(t, dir, "hist.json")["powerW"].([]any)
+			nulls, zeros := 0, []int{}
+			for k, v := range series {
+				w, isNum := v.(float64)
+				switch {
+				case !isNum:
+					nulls++
+				case w == 0:
+					zeros = append(zeros, k)
+				case w != 13.5:
+					t.Errorf("hist.powerW[%d] = %v, want 13.5", k, w)
+				}
+			}
+			if len(series) != ringSize || nulls != tc.nulls {
+				t.Fatalf("hist.powerW = %d entries, %d null; want %d entries, %d null", len(series), nulls, ringSize, tc.nulls)
+			}
+			if len(zeros) != tc.zeros || (tc.zeros == 1 && zeros[0] != tc.zeroAt) {
+				t.Fatalf("hist.powerW holds its 0 W entries at %v, want %d at %v", zeros, tc.zeros, tc.zeroAt)
+			}
+		})
+	}
+
+	t.Run("before the first history sample", func(t *testing.T) {
+		// live.powerW is the ring's newest sample, and there is none yet.
+		// status.json is written from the very first good tick all the same.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, false, 2*time.Second) // idle: no history fetched
+		if d.sampled {
+			t.Fatal("history was ingested")
+		}
+		if raw := readFile(t, filepath.Join(dir, "status.json")); strings.Contains(raw, "powerW") {
+			t.Fatalf("power is published before the first history sample: %s", raw)
+		}
+	})
+
+	t.Run("failed tick", func(t *testing.T) {
+		// A failed tick measures nothing and publishes the zero live block;
+		// that block carries no power either, metered dish or not.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		d.failTick(t0.Add(2*time.Second), "refused", 2*time.Second, false)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("a failed tick publishes live.powerW = %v, want no key", got)
+		}
+	})
+}
+
 func TestHostileHistoryShortArrays(t *testing.T) {
 	// Marketplace security review: goodTick used to validate only the
 	// latency array, so a hostile LAN endpoint answering as the dish could

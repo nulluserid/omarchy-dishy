@@ -787,6 +787,14 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 	o := s.GetObstructionStats()
 	totalOut, countOut := outagesInWindow(d.lastOutages, now.Unix(), 15*60)
 	p50, p95, mean := latStats(d.arrays[aLat], 300)
+	// Power is published only when the dish meters it. Hardware that does
+	// not answers with no powerIn or with 0.0 W for every sample, which a
+	// running dish never draws: either way there is nothing to show, and
+	// a published 0 was read as a real "0.0 W" (#10).
+	var livePower *float64
+	if d.lastPowerW > 0 {
+		livePower = pf(d.lastPowerW, 1)
+	}
 
 	sf := &statusFile{
 		Ts: now.Unix(),
@@ -806,7 +814,7 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 			LatencyMs: round(float64(s.GetPopPingLatencyMs()), 1),
 			DownMbps:  round(float64(s.GetDownlinkThroughputBps())/1e6, 2),
 			UpMbps:    round(float64(s.GetUplinkThroughputBps())/1e6, 2),
-			PowerW:    round(d.lastPowerW, 1),
+			PowerW:    livePower,
 
 			TypicalDownMbps: typicalDownNow(&d.arrays, d.lastNewest, d.lastSampleWall, now),
 		},
@@ -880,6 +888,18 @@ func (d *daemon) buildStatusFail(now time.Time, msg string) *statusFile {
 	return sf
 }
 
+// ringHasPositive reports whether a holds a positive sample, the mark of a
+// dish that meters power. One that does not fills the ring with nils (no
+// powerIn in the answer) or with real zeros, and neither is a reading.
+func ringHasPositive(a []*float64) bool {
+	for _, v := range a {
+		if v != nil && *v > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // buildHist emits the ring time-ordered (oldest→newest, per CONTRACT): the
 // arrays are slot-indexed, so rotate around the newest sample's global index.
 func (d *daemon) buildHist(now time.Time) *histFile {
@@ -897,6 +917,14 @@ func (d *daemon) buildHist(now time.Time) *histFile {
 		}
 		return out
 	}
+	// powerW keeps its n entries like every series — the consumer refuses
+	// a hist.json whose series differ in length — but is null throughout
+	// when the ring holds no positive sample: an unmetered dish's flat line
+	// of zeros was drawn as a real 0 W trace (#10).
+	power := make([]*float64, ringSize)
+	if ringHasPositive(d.arrays[aPow]) {
+		power = rotated(d.arrays[aPow])
+	}
 	return &histFile{
 		Ts:        now.Unix(),
 		N:         ringSize,
@@ -904,7 +932,7 @@ func (d *daemon) buildHist(now time.Time) *histFile {
 		LatencyMs: rotated(d.arrays[aLat]),
 		DownMbps:  rotated(d.arrays[aDown]),
 		UpMbps:    rotated(d.arrays[aUp]),
-		PowerW:    rotated(d.arrays[aPow]),
+		PowerW:    power,
 		DropRate:  rotated(d.arrays[aDrop]),
 		Outages:   outs,
 		Map:       d.mapData,
