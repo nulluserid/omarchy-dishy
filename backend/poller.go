@@ -544,6 +544,11 @@ func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now 
 		if p := d.arrays[aPow][newestSlot]; p != nil {
 			d.lastPowerW = *p // carried through phantoms, so never a fake 0
 		}
+	} else {
+		// No powerIn in this answer: the dish never reported power, or has
+		// stopped. The last reading is not a live one, so it is not held
+		// up as it; the ring goes null as it turns over.
+		d.lastPowerW = 0
 	}
 	if real {
 		d.lastSampleWall = now // freshness anchor for typicalDownNow

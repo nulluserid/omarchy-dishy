@@ -540,6 +540,29 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		})
 	}
 
+	t.Run("metered, then power_in stops", func(t *testing.T) {
+		// The live figure is the newest reading, not the last one the dish
+		// ever sent: once its answers stop carrying power_in there is none,
+		// and the samples still in the ring do not keep one alive in
+		// status.json. (hist.json shows them until the ring has turned over.)
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; !has || got != 13.5 {
+			t.Fatalf("live.powerW = %v while the dish reports power, want 13.5", got)
+		}
+		c.history = mkHist(7, []float32{20}, []float32{0})
+		c.history.PowerIn = nil
+		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
+		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("live.powerW = %v after power_in stopped, want no key", got)
+		}
+	})
+
 	t.Run("before the first history sample", func(t *testing.T) {
 		// live.powerW is the ring's newest sample, and there is none yet.
 		// status.json is written from the very first good tick all the same.
