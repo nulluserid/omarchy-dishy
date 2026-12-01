@@ -68,9 +68,12 @@ hardware without the telemetry does; the daemon used to publish a flat
 `usage.allTimeDownGB`/`allTimeUpGB` include today's bytes: they used to
 carry daily.json's completed-days ledger alone, which stands still all
 day and reads below Today. Not purely additive, then — two rules for
-consumers: a missing `live.powerW`, or an all-null `powerW`, means "no
-power metered", never 0 W; and all-time is complete as published, so
-nothing is to be added to it. daily.json is unchanged in format and
+consumers: `live.powerW` is published only when the newest power sample
+is above 0, so it is absent on a dish without the telemetry, one that
+has stopped reporting it, and for a tick whose newest sample is itself
+0 W — never to be read as 0 W, nor as the dish not metering power, which
+an all-null `powerW` alone says; and all-time is complete as published,
+so nothing is to be added to it. daily.json is unchanged in format and
 behaviour — its `allTime` stays the completed-days ledger, taking today's
 bytes at the local-midnight roll, where the published all-time does not
 move — and every v5 bound stands as written.
@@ -128,13 +131,17 @@ and day-*.json live per dish in `dishes/<dish-id>/` there):
   sample). Same math as the day store (below), so the bar readout, panel
   stat, and Last 24h chart agree. The bar's `typical` readout holds the
   last value for 5 minutes across brief idle stretches.
-- `live.powerW` (v6): published only when the dish meters power — its
-  newest history sample is above 0. The key is absent when the dish
-  reports no `power_in` or reports 0 W throughout (hardware without the
-  telemetry; a dish that is answering never draws 0 W), before the first
-  history sample, and on every failed tick (`ok:false`), whose `live`
-  block is the zero block. Absent means "not metered", never 0 W: a
-  consumer shows nothing there rather than 0.0 W.
+- `live.powerW` (v6): published only when the newest power sample is
+  above 0. The key is absent when the dish reports no `power_in` or
+  reports 0 W throughout (hardware without the telemetry; a dish that is
+  answering never draws 0 W), before the first history sample, and on
+  every failed tick (`ok:false`), whose `live` block is the zero block.
+  Absent means there is no power reading above zero to show — the dish
+  does not meter power, has stopped reporting it, or its newest sample
+  is itself 0 W — and must never be read as 0 W: a consumer shows
+  nothing there rather than 0.0 W, and decides whether the dish meters
+  power from hist.json's `powerW`, a sample above zero in the ring, as
+  the plugin does.
 - `usage` (v6): `downGB`/`upGB` are today's bytes so far;
   `allTimeDownGB`/`allTimeUpGB` are the lifetime's — the completed days
   plus today — summed in bytes and rounded once. So All-time grows
