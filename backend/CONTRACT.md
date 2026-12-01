@@ -68,9 +68,12 @@ hardware without the telemetry does; the daemon used to publish a flat
 `usage.allTimeDownGB`/`allTimeUpGB` include today's bytes: they used to
 carry daily.json's completed-days ledger alone, which stands still all
 day and reads below Today. Not purely additive, then — two rules for
-consumers: a missing `live.powerW`, or an all-null `powerW`, means "no
-power metered", never 0 W; and all-time is complete as published, so
-nothing is to be added to it. daily.json is unchanged in format and
+consumers: `live.powerW` is published only when the newest power sample
+is above 0, so it is absent on a dish without the telemetry, one that
+has stopped reporting it, and for a tick whose newest sample is itself
+0 W — never to be read as 0 W, nor as the dish not metering power, which
+an all-null `powerW` alone says; and all-time is complete as published,
+so nothing is to be added to it. daily.json is unchanged in format and
 behaviour — its `allTime` stays the completed-days ledger, taking today's
 bytes at the local-midnight roll, where the published all-time does not
 move — and every v5 bound stands as written.
