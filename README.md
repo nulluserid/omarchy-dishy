@@ -57,11 +57,13 @@ data.
     their values in the header) beside throughput (down fill / up line,
     each value in its series' colour) — drop strip and 15-min drop stats
     under the latency plot
-  - Today chart (per-minute typical active throughput on a fixed 24-hour
-    axis, the day's peak in its header; 30-day rolling history in
-    `<state dir>/dishes/<dish-id>/day-YYYYMMDD.json`; the state dir is
-    `$XDG_STATE_HOME/starlinkd`, else `~/.local/state/starlinkd`) beside
-    power draw
+  - Last 24h chart (the trailing 24 hours of per-minute typical active
+    throughput, stitched from the previous and the current day files in
+    `<state dir>/dishes/<dish-id>/day-YYYYMMDD.json`, so it does not blank
+    at local midnight; its average and peak in the header; 30-day rolling
+    history; the state dir is `$XDG_STATE_HOME/starlinkd`, else
+    `~/.local/state/starlinkd`) beside power draw — the power block is
+    left out on dishes that do not report power draw
   - recent outages with cause and duration (dish-reported, latest three)
   - obstruction view (sky-coverage map + stats) beside the egress lookup:
     public IP + approximate exit city/region and carrier — one ifconfig.co
