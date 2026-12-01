@@ -40,7 +40,7 @@ var MAX_ALERTS = 64
 var MAX_ROW_LABELS = 3
 
 // The satellite glyph the bar widget and the panel's header share.
-var GLYPH = "\udb86\udc80"  // nf-md-satellite_uplink
+var GLYPH = "\udb82\udd09"  // nf-md-satellite_uplink (U+F0909)
 
 function parse(text) {
   try {
