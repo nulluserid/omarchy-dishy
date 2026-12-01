@@ -332,6 +332,246 @@ func TestPhantomForwardFill(t *testing.T) {
 	}
 }
 
+// jsonNum is one number of a parsed state file.
+func jsonNum(t *testing.T, m map[string]any, key string) float64 {
+	t.Helper()
+	v, ok := m[key].(float64)
+	if !ok {
+		t.Fatalf("%s = %v, want a number", key, m[key])
+	}
+	return v
+}
+
+func TestUsageAllTimeIncludesToday(t *testing.T) {
+	// daily.json's allTime is the completed-days ledger: it takes today's
+	// bytes only at the local-midnight roll. Published alone (v1.7.0),
+	// All-time stood still all day and could read below Today, which grows
+	// live (issue #16). Both status builders now publish the ledger plus
+	// today through buildUsage — summed in bytes, rounded once — while
+	// daily.json keeps its format and its roll.
+	st := onlineStatus() // the local keeps the grpc status package unshadowed
+
+	t.Run("fresh install", func(t *testing.T) {
+		// No ledger yet, so All-time is exactly what today has booked. The
+		// first tick adopts the dish and resets the usage epoch; only the
+		// second tick's ring delta is today's (TestDishSwitchPartitionsKeepStats).
+		dir := t.TempDir()
+		c := mkStub()
+		c.history = mkHist(0, []float32{20}, []float32{0})
+		d := newDaemon(config{
+			interval: 2 * time.Second, idleInterval: 10 * time.Second,
+			idleHistInterval: time.Minute, mapInterval: time.Minute,
+			geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
+		}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		// The second tick, 101 s later, books its 100-sample ring delta: a
+		// sample counts only once its wall time postdates the start, so the
+		// tick has to be at least as far out as the delta. 80 Mbps down and
+		// 8 Mbps up: 1.00 GB and 0.10 GB.
+		c.history = mkHist(100, []float32{20}, []float32{0})
+		for i := range c.history.DownlinkThroughputBps {
+			c.history.DownlinkThroughputBps[i] = 80_000_000
+			c.history.UplinkThroughputBps[i] = 8_000_000
+		}
+		d.goodTick(t0.Add(101*time.Second), c.status, false, true, 101*time.Second)
+
+		usage, _ := readJSON(t, dir, "status.json")["usage"].(map[string]any)
+		for _, k := range []string{"downGB", "allTimeDownGB"} {
+			if got := jsonNum(t, usage, k); got != 1 {
+				t.Errorf("usage.%s = %v, want 1", k, got)
+			}
+		}
+		for _, k := range []string{"upGB", "allTimeUpGB"} {
+			if got := jsonNum(t, usage, k); got != 0.1 {
+				t.Errorf("usage.%s = %v, want 0.1", k, got)
+			}
+		}
+		// The ledger on disk is not written early to match: it still holds
+		// no completed day, and today's bytes stay today's until midnight.
+		ledger, _ := readJSON(t, filepath.Join(dir, "dishes", "ut-test"), "daily.json")["allTime"].(map[string]any)
+		if jsonNum(t, ledger, "downBytes") != 0 || jsonNum(t, ledger, "upBytes") != 0 {
+			t.Errorf("daily.json allTime = %v on a fresh install, want the empty ledger", ledger)
+		}
+	})
+
+	// A settled install partway through a day: the ledger holds the
+	// completed days, today's counters have grown since midnight.
+	midDay := dailyFile{Date: "2026-11-30", DownBytes: 1_340_000_000, UpBytes: 560_000_000,
+		OnlineS: 86_000, TotalS: 86_400, Outages: 1,
+		AllTime: dailyAllTime{DownBytes: 811_000_000_000, UpBytes: 41_000_000_000}}
+	midDayWant := usageStats{DownGB: 1.34, UpGB: 0.56, AllTimeDownGB: 812.34, AllTimeUpGB: 41.56}
+	d := newDaemon(config{dir: t.TempDir()}, mkStub())
+
+	t.Run("mid-day", func(t *testing.T) {
+		d.daily = midDay
+		if got := d.buildStatus(t0, st, "ONLINE", "").Usage; got != midDayWant {
+			t.Fatalf("usage = %+v, want %+v (completed days plus today)", got, midDayWant)
+		}
+	})
+
+	t.Run("rounded once", func(t *testing.T) {
+		// The lifetime is rounded once, as bytes. Neither the ledger alone
+		// nor the two published figures added can stand in for it: with the
+		// same bytes on each side, each reads 0.01 when it is 0.006 GB and
+		// 0.00 when it is 0.004 GB, while the two together are 0.012 GB and
+		// 0.008 GB — 0.01 both times.
+		for _, tc := range []struct {
+			eachSide int64   // bytes, on the ledger's side and on today's
+			alone    float64 // what each side reads published on its own
+		}{{6_000_000, 0.01}, {4_000_000, 0.00}} {
+			both := dailyAllTime{DownBytes: tc.eachSide, UpBytes: tc.eachSide}
+			d.daily = dailyFile{Date: "2026-11-30", DownBytes: tc.eachSide, UpBytes: tc.eachSide, AllTime: both}
+			got := d.buildStatus(t0, st, "ONLINE", "").Usage
+			if got.DownGB != tc.alone || got.UpGB != tc.alone {
+				t.Fatalf("%d bytes on each side: today = %v/%v, want %v (what one side reads alone)",
+					tc.eachSide, got.DownGB, got.UpGB, tc.alone)
+			}
+			if got.AllTimeDownGB != 0.01 || got.AllTimeUpGB != 0.01 {
+				t.Fatalf("%d bytes on each side: all-time = %v/%v, want 0.01/0.01 (the bytes summed, rounded once — not %v + %v)",
+					tc.eachSide, got.AllTimeDownGB, got.AllTimeUpGB, tc.alone, tc.alone)
+			}
+		}
+	})
+
+	t.Run("fail tick", func(t *testing.T) {
+		d.daily = midDay
+		if got := d.buildStatusFail(t0, "refused").Usage; got != midDayWant {
+			t.Fatalf("a failed tick reports %+v, want the good tick's %+v", got, midDayWant)
+		}
+	})
+
+	t.Run("local midnight roll", func(t *testing.T) {
+		midnight := time.Date(2026, 11, 30, 0, 0, 0, 0, time.Local)
+		d.daily = midDay
+		d.daily.Date = midnight.AddDate(0, 0, -1).Format("2006-01-02")
+		before := d.buildStatus(midnight.Add(-time.Second), st, "ONLINE", "").Usage
+		d.rollDaily(midnight)
+		after := d.buildStatus(midnight, st, "ONLINE", "").Usage
+		if before != midDayWant {
+			t.Fatalf("before the roll = %+v, want %+v", before, midDayWant)
+		}
+		// The roll moves today's bytes into the ledger; the published sum
+		// is the same bytes before and after, while today starts at 0.
+		if after.AllTimeDownGB != before.AllTimeDownGB || after.AllTimeUpGB != before.AllTimeUpGB {
+			t.Fatalf("all-time across the roll = %v → %v, want identical", before, after)
+		}
+		if after.DownGB != 0 || after.UpGB != 0 {
+			t.Fatalf("today after the roll = %+v, want 0", after)
+		}
+		if d.daily.AllTime.DownBytes != 812_340_000_000 || d.daily.AllTime.UpBytes != 41_560_000_000 {
+			t.Fatalf("ledger after the roll = %+v, want today's bytes moved in", d.daily.AllTime)
+		}
+	})
+}
+
+func TestUnmeteredPowerOmitted(t *testing.T) {
+	// Not every dish meters power: starlink-grpc-tools documents that
+	// unsupported hardware answers 0.0 throughout, and an answer may carry
+	// no power_in at all. The daemon published both as a reading — 0 W in
+	// status.json, a flat line of 0 in hist.json — and the panel showed
+	// "Power 0.0 W" (#10). A dish that answers draws power and never 0 W,
+	// so power is published only when a sample says it is metered. hist.json's
+	// powerW keeps its n entries either way: the consumer refuses a file
+	// whose series differ in length.
+	for _, tc := range []struct {
+		name     string
+		mutate   func(h *dish.DishGetHistoryResponse)
+		wantLive float64 // live.powerW; 0 means the key must be absent
+		nulls    int     // hist.powerW entries that are null
+		zeros    int     // entries that are a real 0 W
+		zeroAt   int     // where in the time-ordered series that zero sits
+	}{
+		{"power_in all zero", func(h *dish.DishGetHistoryResponse) {
+			for i := range h.PowerIn {
+				h.PowerIn[i] = 0
+			}
+		}, 0, ringSize, 0, -1},
+		{"power_in absent", func(h *dish.DishGetHistoryResponse) { h.PowerIn = nil },
+			0, ringSize, 0, -1},
+		{"metered", func(*dish.DishGetHistoryResponse) {}, 13.5, 0, 0, -1},
+		// A metered dish's own 0 W sample is a reading and stays in the
+		// series, where its sample is in time order: slot 400 is entry
+		// (400 + 899 - 5) mod 900 with the cursor at 5.
+		{"metered, one real zero", func(h *dish.DishGetHistoryResponse) { h.PowerIn[400] = 0 },
+			13.5, 0, 1, 394},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := mkStub()
+			tc.mutate(c.history)
+			d := newDaemon(config{
+				interval: 2 * time.Second, idleInterval: 10 * time.Second,
+				idleHistInterval: time.Minute, mapInterval: time.Minute,
+				geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
+			}, c)
+			d.startWall = t0.Add(-time.Hour)
+			d.goodTick(t0, c.status, true, true, 2*time.Second) // active: hist.json is written
+
+			raw := readFile(t, filepath.Join(dir, "status.json"))
+			live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+			got, has := live["powerW"]
+			switch {
+			case tc.wantLive == 0 && (has || strings.Contains(raw, "powerW")):
+				t.Fatalf("a dish that does not meter power is published as %v: %s", got, raw)
+			case tc.wantLive != 0 && (!has || got != tc.wantLive):
+				t.Fatalf("live.powerW = %v, want %v", got, tc.wantLive)
+			}
+
+			series, _ := readJSON(t, dir, "hist.json")["powerW"].([]any)
+			nulls, zeros := 0, []int{}
+			for k, v := range series {
+				w, isNum := v.(float64)
+				switch {
+				case !isNum:
+					nulls++
+				case w == 0:
+					zeros = append(zeros, k)
+				case w != 13.5:
+					t.Errorf("hist.powerW[%d] = %v, want 13.5", k, w)
+				}
+			}
+			if len(series) != ringSize || nulls != tc.nulls {
+				t.Fatalf("hist.powerW = %d entries, %d null; want %d entries, %d null", len(series), nulls, ringSize, tc.nulls)
+			}
+			if len(zeros) != tc.zeros || (tc.zeros == 1 && zeros[0] != tc.zeroAt) {
+				t.Fatalf("hist.powerW holds its 0 W entries at %v, want %d at %v", zeros, tc.zeros, tc.zeroAt)
+			}
+		})
+	}
+
+	t.Run("before the first history sample", func(t *testing.T) {
+		// live.powerW is the ring's newest sample, and there is none yet.
+		// status.json is written from the very first good tick all the same.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, false, 2*time.Second) // idle: no history fetched
+		if d.sampled {
+			t.Fatal("history was ingested")
+		}
+		if raw := readFile(t, filepath.Join(dir, "status.json")); strings.Contains(raw, "powerW") {
+			t.Fatalf("power is published before the first history sample: %s", raw)
+		}
+	})
+
+	t.Run("failed tick", func(t *testing.T) {
+		// A failed tick measures nothing and publishes the zero live block;
+		// that block carries no power either, metered dish or not.
+		dir := t.TempDir()
+		c := mkStub()
+		d := newDaemon(config{dir: dir}, c)
+		d.startWall = t0.Add(-time.Hour)
+		d.goodTick(t0, c.status, false, true, 2*time.Second)
+		d.failTick(t0.Add(2*time.Second), "refused", 2*time.Second, false)
+		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
+		if got, has := live["powerW"]; has {
+			t.Fatalf("a failed tick publishes live.powerW = %v, want no key", got)
+		}
+	})
+}
+
 func TestHostileHistoryShortArrays(t *testing.T) {
 	// Marketplace security review: goodTick used to validate only the
 	// latency array, so a hostile LAN endpoint answering as the dish could

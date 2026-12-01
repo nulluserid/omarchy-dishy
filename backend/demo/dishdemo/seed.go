@@ -65,10 +65,11 @@ type event struct {
 	To    string `json:"to,omitempty"`
 }
 
-// runSeed writes what a starlinkd that had been running all day would have by
-// now: today's minute history, the dish's counters, the events of today's
-// outages and a config.json whose target is this fake dish. dir must be empty
-// — a real daemon's state directory never is.
+// runSeed writes what a starlinkd that had been running since yesterday
+// would have by now: yesterday's whole day and today's minute history so
+// far, the dish's counters, the events of today's outages and a config.json
+// whose target is this fake dish. dir must be empty — a real daemon's state
+// directory never is.
 func runSeed(dir, name, target string) error {
 	d, err := newFakeDish(name, time.Now())
 	if err != nil {
@@ -83,6 +84,7 @@ func runSeed(dir, name, target string) error {
 
 	now := time.Now()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	yesterday := midnight.AddDate(0, 0, -1)
 	date := now.Format("2006-01-02")
 	// The daemon's first tick backfills the newest 900 s from the dish's ring
 	// and skips samples at or before lastTs (CONTRACT.md "day-*.json"), and
@@ -95,32 +97,22 @@ func runSeed(dir, name, target string) error {
 		LastTs:  max(m0.Unix()-1, midnight.Unix()-1),
 		Minutes: make([]dayMinute, dayMinutesPerDay),
 	}
-
-	var downBytes, upBytes, populated int64
-	for min := midnight; min.Before(m0); min = min.Add(time.Minute) {
-		idle := !active(min)
-		var downs, ups, pings, drops, pows []float64
-		for sec := min.Unix(); sec < min.Unix()+60; sec++ {
-			s := d.sample(sec, idle)
-			downBytes += int64(s.downBps / 8)
-			upBytes += int64(s.upBps / 8)
-			// The daemon rounds each sample before it aggregates; same here.
-			downs = append(downs, round(float64(s.downBps)/1e6, 2))
-			ups = append(ups, round(float64(s.upBps)/1e6, 2))
-			drops = append(drops, float64(s.drop))
-			pows = append(pows, round(float64(s.powerW), 1))
-			if s.latMs > 0 {
-				pings = append(pings, round(float64(s.latMs), 2))
-			}
-		}
-		df.Minutes[min.Hour()*60+min.Minute()] = aggregate(downs, ups, pings, drops, pows)
-		populated++
-	}
+	populated, downBytes, upBytes := d.seedMinutes(&df, midnight, m0)
 	for sec := max(m0.Unix(), midnight.Unix()); sec <= now.Unix(); sec++ {
 		s := d.sample(sec, false)
 		downBytes += int64(s.downBps / 8)
 		upBytes += int64(s.upBps / 8)
 	}
+	// Yesterday is whole, so the panel's last-24-hours chart is a full
+	// window at any hour of the day. The daemon itself never loads it — it
+	// reads today's file — and yesterday's bytes are not today's: they are
+	// inside the all-time constant below with every other completed day.
+	ydf := dayFile{
+		Date:    yesterday.Format("2006-01-02"),
+		LastTs:  midnight.Unix() - 1,
+		Minutes: make([]dayMinute, dayMinutesPerDay),
+	}
+	d.seedMinutes(&ydf, yesterday, midnight)
 
 	var outages, offline int64
 	var events []event
@@ -188,6 +180,9 @@ func runSeed(dir, name, target string) error {
 	if err := put(filepath.Join(part, dayFileName(date)), df); err != nil {
 		return err
 	}
+	if err := put(filepath.Join(part, dayFileName(ydf.Date)), ydf); err != nil {
+		return err
+	}
 	// The target in config.json is what the Dishy widget compares its "Dish
 	// address" setting with: once the two match the widget stops pushing the
 	// real dish's address to the demo daemon.
@@ -202,7 +197,7 @@ func runSeed(dir, name, target string) error {
 	if totalS > 0 {
 		avail = 100 * float64(daily.OnlineS) / float64(totalS)
 	}
-	_, err = fmt.Printf("seeded %s (%s): %d minutes of today, down %.1f GB up %.1f GB, availability %.2f%%, %d outages\n",
+	_, err = fmt.Printf("seeded %s (%s): %d minutes of today and all of yesterday, down %.1f GB up %.1f GB, availability %.2f%%, %d outages\n",
 		part, name, populated, float64(downBytes)/1e9, float64(upBytes)/1e9, avail, outages)
 	return err
 }
@@ -241,6 +236,32 @@ func active(min time.Time) bool {
 	// minutes long.
 	return unit(mix(int64(m/4-1), saltActive)) < activityByHour[min.Hour()] &&
 		unit(mix(int64(m), saltRun)) < 0.5
+}
+
+// seedMinutes aggregates the whole minutes from start (inclusive) up to end
+// (exclusive) into df the way the daemon's day store does, and returns how
+// many there were and the bytes they carried.
+func (d *fakeDish) seedMinutes(df *dayFile, start, end time.Time) (minutes, downBytes, upBytes int64) {
+	for min := start; min.Before(end); min = min.Add(time.Minute) {
+		idle := !active(min)
+		var downs, ups, pings, drops, pows []float64
+		for sec := min.Unix(); sec < min.Unix()+60; sec++ {
+			s := d.sample(sec, idle)
+			downBytes += int64(s.downBps / 8)
+			upBytes += int64(s.upBps / 8)
+			// The daemon rounds each sample before it aggregates; same here.
+			downs = append(downs, round(float64(s.downBps)/1e6, 2))
+			ups = append(ups, round(float64(s.upBps)/1e6, 2))
+			drops = append(drops, float64(s.drop))
+			pows = append(pows, round(float64(s.powerW), 1))
+			if s.latMs > 0 {
+				pings = append(pings, round(float64(s.latMs), 2))
+			}
+		}
+		df.Minutes[min.Hour()*60+min.Minute()] = aggregate(downs, ups, pings, drops, pows)
+		minutes++
+	}
+	return minutes, downBytes, upBytes
 }
 
 // aggregate folds one minute the way the daemon's finalizeMinute does: an
