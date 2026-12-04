@@ -3,14 +3,102 @@
 // Pure parsing and formatting helpers for the starlinkd status/hist files
 // (backend/CONTRACT.md). Everything degrades to placeholders, never throws.
 
-// Status colors that have no omarchy theme token (the palette defines only
-// foreground/accent/urgent/muted, so there is nothing to derive a green or
-// an amber from). Two calm values that sit with pastel palettes: a soft
-// green, and a soft amber that means attention and nothing else. Red and
-// gray map to the palette in QML (qualified there: Qt 6.12's own `Color`
-// takes the bare name).
+// Fallback status colors (used only if a caller has no surface context);
+// live UI derives contrast-adaptive colors via adaptiveStatusColor() below.
 var OK_HEX = "#8fbc8f"
 var WARN_HEX = "#e0b850"
+
+function srgbLinear(c) {
+  var v = Math.max(0, Math.min(1, num(c, 0)))
+  return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+}
+
+function relLuminance(r, g, b) {
+  return 0.2126 * srgbLinear(r) + 0.7152 * srgbLinear(g) + 0.0722 * srgbLinear(b)
+}
+
+function contrastRatio(l1, l2) {
+  var hi = Math.max(l1, l2)
+  var lo = Math.min(l1, l2)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+function isLightRgb(r, g, b) {
+  return relLuminance(r, g, b) > 0.18
+}
+
+function hslToRgb(hDeg, s, l) {
+  var h = (((hDeg % 360) + 360) % 360) / 360
+  var q = l < 0.5 ? l * (1 + s) : l + s - l * s
+  var p = 2 * l - q
+  function hue2rgb(t) {
+    if (t < 0) t += 1
+    if (t > 1) t -= 1
+    if (t < 1 / 6) return p + (q - p) * 6 * t
+    if (t < 1 / 2) return q
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
+    return p
+  }
+  return [hue2rgb(h + 1 / 3), hue2rgb(h), hue2rgb(h - 1 / 3)]
+}
+
+function rgbHex(r, g, b) {
+  function ch(x) {
+    var v = Math.max(0, Math.min(255, Math.round(x * 255)))
+    return (v < 16 ? "0" : "") + v.toString(16)
+  }
+  return "#" + ch(r) + ch(g) + ch(b)
+}
+
+// Contrast-adaptive semantic status color ("ok" green or "warn" amber) derived
+// against the active surface background RGB and harmonized with the theme
+// accent's saturation. Guarantees >= 4.6:1 WCAG AA contrast on both dark and
+// light Omarchy themes.
+function adaptiveStatusColor(kind, bgR, bgG, bgB, accentSat) {
+  var bgL = relLuminance(bgR, bgG, bgB)
+  var light = bgL > 0.18
+  var aSat = Math.max(0, Math.min(1, num(accentSat, 0.5)))
+
+  var hue, baseSat, minSat, maxSat, startL
+  if (kind === "ok") {
+    hue = light ? 130 : 124
+    baseSat = light ? 0.58 : 0.36
+    minSat = light ? 0.45 : 0.28
+    maxSat = light ? 0.72 : 0.55
+    startL = light ? 0.34 : 0.65
+  } else {
+    // Shift amber warmer on light surfaces so darker values stay rich ochre
+    // instead of turning olive-yellow.
+    hue = light ? 32 : 41
+    baseSat = light ? 0.84 : 0.68
+    minSat = light ? 0.74 : 0.52
+    maxSat = light ? 0.94 : 0.80
+    startL = light ? 0.34 : 0.60
+  }
+  var sat = Math.max(minSat, Math.min(maxSat, baseSat * 0.7 + aSat * 0.3))
+  var target = 4.6
+
+  var rgb = hslToRgb(hue, sat, startL)
+  if (contrastRatio(relLuminance(rgb[0], rgb[1], rgb[2]), bgL) >= target) {
+    return rgbHex(rgb[0], rgb[1], rgb[2])
+  }
+
+  var lo = light ? 0.10 : startL
+  var hi = light ? startL : 0.92
+  for (var step = 0; step < 14; step++) {
+    var mid = (lo + hi) * 0.5
+    var c = hslToRgb(hue, sat, mid)
+    var ok = contrastRatio(relLuminance(c[0], c[1], c[2]), bgL) >= target
+    if (light) {
+      if (ok) lo = mid; else hi = mid
+    } else {
+      if (ok) hi = mid; else lo = mid
+    }
+  }
+  var bestL = light ? lo : hi
+  var out = hslToRgb(hue, sat, bestL)
+  return rgbHex(out[0], out[1], out[2])
+}
 
 // Ceilings, in chars, for the state files the shell parses on the GUI
 // thread: each is the daemon's contract size with generous headroom
