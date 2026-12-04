@@ -61,6 +61,20 @@ Panel {
     : Qt.hsla(0, 0, Commons.Color.muted.hslLightness, 1)
   readonly property bool hasData: s !== null && !sStale
   readonly property bool isOnlineNow: root.hasData && !!root.s && root.s.state === "ONLINE"
+  // Monotonic Unix-seconds watermark of proven ONLINE status; never reset on
+  // close() so a single missed poll later cannot revive an older orphaned
+  // outage_start in events.jsonl.
+  property real lastOnlineTs: 0
+  function recordOnlineWatermark() {
+    // Check raw s / sStale / s.state directly rather than the derived
+    // isOnlineNow binding, which can still hold its pre-change value while
+    // onSChanged runs during an ONLINE -> OFFLINE transition.
+    if (!root.s || root.sStale || root.s.state !== "ONLINE") return
+    var ts = Model.num(root.s.ts, root.panelNowS)
+    if (ts !== null && ts > root.lastOnlineTs) root.lastOnlineTs = ts
+  }
+  onIsOnlineNowChanged: root.recordOnlineWatermark()
+  onSChanged: root.recordOnlineWatermark()
   // Live wall-clock seconds updated on open() and at the top of every 2 s tick
   // so ongoing outage durations, "ago" timestamps, and the Last 24h strip keep
   // advancing even when hist.json's h.ts freezes during an RPC outage.
@@ -121,13 +135,15 @@ Panel {
   // events.jsonl: daemon-recorded offline / left-network transitions over the
   // last 24 h, merged with hist.json's dish outages so router/dish reboots
   // appear alongside dish-reported events even after the dish ring resets.
-  // Raw file text and current ONLINE state are cached so unchanged 2 s ticks
-  // skip reparsing (ongoing outage durations are computed live from panelNowS);
+  // Raw file text and recovery watermark are cached so unchanged 2 s ticks
+  // skip reparsing unless an ongoing outage can be reconciled by newer ONLINE
+  // evidence (ongoing outage durations are computed live from panelNowS);
   // recentOutages is updated only when Model.sameOutages() detects a real
   // change so Repeater delegates and row hover state survive 2 s ticks.
   property var eventOutages: []
   property string eventsRawCache: ""
-  property bool eventsOnlineCache: false
+  property real eventsRecoveredCache: 0
+  property bool eventsHasOngoing: false
   property var recentOutages: []
   function refreshRecentOutages() {
     var next = Model.mergeOutages(
@@ -135,20 +151,31 @@ Panel {
     if (!Model.sameOutages(root.recentOutages, next)) root.recentOutages = next
   }
   function reloadEvents() {
+    root.recordOnlineWatermark()
+    var recTs = root.lastOnlineTs
     try {
       eventsFile.reload()
       var raw = eventsFile.text()
       if (raw === null || raw === undefined) raw = ""
-      if (raw !== root.eventsRawCache || root.isOnlineNow !== root.eventsOnlineCache) {
+      if (raw !== root.eventsRawCache || (root.eventsHasOngoing && recTs > root.eventsRecoveredCache)) {
         root.eventsRawCache = raw
-        root.eventsOnlineCache = root.isOnlineNow
+        root.eventsRecoveredCache = recTs
         root.eventOutages = raw !== ""
-          ? Model.parseRecentEventOutages(raw, root.panelNowS, undefined, root.isOnlineNow)
+          ? Model.parseRecentEventOutages(raw, root.panelNowS, undefined, recTs)
           : []
+        var ongoing = false
+        for (var i = 0; i < root.eventOutages.length; i++) {
+          if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
+            ongoing = true
+            break
+          }
+        }
+        root.eventsHasOngoing = ongoing
       }
     } catch (e) {
       root.eventsRawCache = ""
-      root.eventsOnlineCache = false
+      root.eventsRecoveredCache = 0
+      root.eventsHasOngoing = false
       root.eventOutages = []
     }
     root.refreshRecentOutages()
@@ -293,6 +320,7 @@ Panel {
 
   function open() {
     root.panelNowS = Math.floor(Date.now() / 1000)
+    root.recordOnlineWatermark()
     root.controller.show()
   }
   function close() {
@@ -301,7 +329,8 @@ Panel {
     root.map = null
     root.eventOutages = []
     root.eventsRawCache = ""
-    root.eventsOnlineCache = false
+    root.eventsRecoveredCache = 0
+    root.eventsHasOngoing = false
     root.recentOutages = []
     // Day files are parsed only while open. Yesterday's cached parse goes
     // with its path, so reopening reads it afresh.

@@ -914,15 +914,21 @@ function bucketDaySeries(values, dayDrops, buckets) {
 // update reboot) or a `BOOTING` state transition (reboot).
 // Unmatched outage_start entries (e.g. daemon restarted mid-outage, losing its
 // in-memory openOutage) are reconciled against newer recovery events
-// (state_change -> ONLINE or dish_switch) or fresh status (isOnlineNow) so
-// recovered links never produce ghost ongoing outages over healthy time.
+// (state_change -> ONLINE or dish_switch) or a monotonic recovery watermark
+// (recoveredTs: Unix seconds of proven ONLINE state, or boolean for callers
+// passing isOnlineNow) so recovered links never produce ghost ongoing outages
+// over healthy time — and a later missed poll cannot revive an old start.
 // Walks backwards from the end of the file with bounded line/size caps so even
 // a full 512 KB log stays O(recent lines) on the GUI thread.
-function parseRecentEventOutages(text, nowS, windowS, isOnlineNow) {
+function parseRecentEventOutages(text, nowS, windowS, recoveredTs) {
   if (!text) return []
   var raw = String(text)
   if (raw.length > MAX_EVENTS_CHARS) return []
   var now = num(nowS, Math.floor(Date.now() / 1000))
+  var recTs = typeof recoveredTs === "boolean"
+    ? (recoveredTs ? now : 0)
+    : num(recoveredTs, 0)
+  if (recTs < 0) recTs = 0
   var win = Math.max(60, num(windowS, DAY_MINUTES * 60))
   var cutoff = now - win
   var scanCutoff = cutoff - 600
@@ -988,7 +994,7 @@ function parseRecentEventOutages(text, nowS, windowS, isOnlineNow) {
             ongoing: false,
             source: "daemon"
           })
-        } else if (isOnlineNow !== true) {
+        } else if (recTs < ts) {
           var openDur = Math.max(1, Math.round(now - ts))
           out.push({
             start: ts,
