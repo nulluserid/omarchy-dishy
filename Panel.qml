@@ -110,23 +110,48 @@ Panel {
     }
     var next = Model.validMap(root.h ? root.h.map : null)
     if (!Model.sameMap(root.map, next)) root.map = next
+    root.refreshRecentOutages()
   }
 
   // events.jsonl: daemon-recorded offline / left-network transitions over the
   // last 24 h, merged with hist.json's dish outages so router/dish reboots
   // appear alongside dish-reported events even after the dish ring resets.
+  // Raw file text is cached so unchanged 2 s ticks skip reparsing unless an
+  // ongoing outage needs its elapsed duration refreshed; recentOutages is
+  // updated only when Model.sameOutages() detects a real change so Repeater
+  // delegates and row hover state survive 2 s ticks.
   property var eventOutages: []
+  property string eventsRawCache: ""
+  property var recentOutages: []
+  function refreshRecentOutages() {
+    var next = Model.mergeOutages(
+      root.h ? root.h.outages : [], root.eventOutages, root.h ? root.h.ts : root.dayNowS)
+    if (!Model.sameOutages(root.recentOutages, next)) root.recentOutages = next
+  }
   function reloadEvents() {
     try {
       eventsFile.reload()
-      root.eventOutages = Model.parseRecentEventOutages(
-        eventsFile.text(), h ? h.ts : Math.floor(Date.now() / 1000))
+      var raw = eventsFile.text()
+      if (raw === null || raw === undefined) raw = ""
+      var hasOngoing = false
+      for (var i = 0; i < root.eventOutages.length; i++) {
+        if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
+          hasOngoing = true
+          break
+        }
+      }
+      if (raw !== root.eventsRawCache || hasOngoing) {
+        root.eventsRawCache = raw
+        root.eventOutages = raw !== ""
+          ? Model.parseRecentEventOutages(raw, root.h ? root.h.ts : Math.floor(Date.now() / 1000))
+          : []
+      }
     } catch (e) {
+      root.eventsRawCache = ""
       root.eventOutages = []
     }
+    root.refreshRecentOutages()
   }
-  readonly property var recentOutages: Model.mergeOutages(
-    h ? h.outages : [], root.eventOutages, h ? h.ts : root.dayNowS)
 
   // day-YYYYMMDD.json: per-minute day aggregates, read only while open;
   // null = missing, unreadable, oversize, or not a day file of the day
@@ -273,6 +298,8 @@ Panel {
     root.h = null
     root.map = null
     root.eventOutages = []
+    root.eventsRawCache = ""
+    root.recentOutages = []
     // Day files are parsed only while open. Yesterday's cached parse goes
     // with its path, so reopening reads it afresh.
     root.dayData = null

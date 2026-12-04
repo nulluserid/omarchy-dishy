@@ -274,6 +274,7 @@ function titleCase(snake) {
 function formatOutageCause(raw) {
   var s = String(raw || "").trim()
   if (!s) return "Unknown"
+  if (s.length > 128) s = s.substring(0, 128)
   var idx = s.indexOf(" (")
   if (idx >= 0) {
     return titleCase(s.substring(0, idx)) + " (" + s.substring(idx + 2).toLowerCase()
@@ -739,13 +740,14 @@ var DAY_MINUTES = 1440
 
 // A day file after parseBounded, or null when its shape is off: a plain
 // object whose minutes is an array of exactly DAY_MINUTES entries — each a
-// minute without data (null, or an object with no downTyp) or an object
-// whose downTyp is a finite number — and whose date is expectedDate when
-// one is given. The panel names the day it asks for, so a file of another
-// day is refused: name and content must agree. Only downTyp is checked,
-// as it is all the panel reads from a day file. The panel walks the file
-// on every 2 s reload, so it must scale with the day and never with the
-// file: a tampered one degrades exactly like an unreadable one.
+// minute without data (null) or an object whose optional downTyp, n, and
+// drop fields (when present and non-null) are finite numbers — and whose
+// date is expectedDate when one is given. The panel names the day it asks
+// for, so a file of another day is refused: name and content must agree.
+// Only downTyp, n, and drop are checked, as they are what the panel reads
+// from a day file. The panel walks the file on every 2 s reload, so it must
+// scale with the day and never with the file: a tampered one degrades
+// exactly like an unreadable one.
 function validDay(doc, expectedDate) {
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null
   var m = doc.minutes
@@ -756,6 +758,10 @@ function validDay(doc, expectedDate) {
     if (!minute || typeof minute !== "object" || Array.isArray(minute)) return null
     var v = minute.downTyp
     if (v !== undefined && v !== null && (typeof v !== "number" || !isFinite(v))) return null
+    var n = minute.n
+    if (n !== undefined && n !== null && (typeof n !== "number" || !isFinite(n))) return null
+    var d = minute.drop
+    if (d !== undefined && d !== null && (typeof d !== "number" || !isFinite(d))) return null
   }
   if (typeof expectedDate === "string" && expectedDate !== "" && doc.date !== expectedDate) return null
   return doc
@@ -843,14 +849,14 @@ function rolling24hDrops(prevDay, today, curMinute) {
     n = m && typeof m === "object" && !Array.isArray(m) ? num(m.n, 0) : 0
     if (n <= 0) { out.push(-1); continue }
     v = num(m.drop)
-    out.push(v !== null && v > 0 ? v : 0)
+    out.push(v !== null && v > 0 ? Math.min(1, v) : 0)
   }
   for (i = 0; i <= cur; i++) {
     m = i < curr.length ? curr[i] : null
     n = m && typeof m === "object" && !Array.isArray(m) ? num(m.n, 0) : 0
     if (n <= 0) { out.push(-1); continue }
     v = num(m.drop)
-    out.push(v !== null && v > 0 ? v : 0)
+    out.push(v !== null && v > 0 ? Math.min(1, v) : 0)
   }
   return out
 }
@@ -911,14 +917,16 @@ function parseRecentEventOutages(text, nowS, windowS) {
   var win = Math.max(60, num(windowS, DAY_MINUTES * 60))
   var cutoff = now - win
   var scanCutoff = cutoff - 600
-  var lines = raw.split("\n")
   var out = []
   var updateClearedTs = []
   var bootingTs = []
   var latestEndTs = -1
   var scanned = 0
-  for (var i = lines.length - 1; i >= 0 && scanned < 512 && out.length < 32; i--) {
-    var line = lines[i].trim()
+  var pos = raw.length
+  while (pos > 0 && scanned < 512 && out.length < 32) {
+    var nl = raw.lastIndexOf("\n", pos - 1)
+    var line = raw.substring(nl + 1, pos).trim()
+    pos = nl
     if (!line) continue
     scanned++
     var ev = parse(line)
@@ -1058,6 +1066,27 @@ function mergeOutages(dishOutages, eventOutages, nowS) {
   }
   merged.sort(function(a, b) { return b.start - a.start })
   return merged.slice(0, 24)
+}
+
+// True when two mergeOutages() lists contain the same entries in order.
+// Used by Panel.qml to avoid replacing root.recentOutages (and tearing down
+// Repeater delegates / hover state) on unchanged 2 s ticks.
+function sameOutages(a, b) {
+  if (!a || !b) return !a && !b
+  if (a.length !== b.length) return false
+  for (var i = 0; i < a.length; i++) {
+    var x = a[i], y = b[i]
+    if (!x || !y) {
+      if (x !== y) return false
+      continue
+    }
+    if (x.start !== y.start || x.end !== y.end || x.durS !== y.durS
+        || x.label !== y.label || !!x.leftNetwork !== !!y.leftNetwork
+        || !!x.ongoing !== !!y.ongoing || x.source !== y.source) {
+      return false
+    }
+  }
+  return true
 }
 
 // Per-bucket status + tooltip metadata over the trailing 24 h window, aligned
