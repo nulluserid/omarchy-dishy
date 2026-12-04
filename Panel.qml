@@ -658,7 +658,7 @@ Panel {
                   anchors.margins: 1
                   anchors.topMargin: 0
                   height: Style.space(6)
-                  cells: h ? Model.clockLatencyHeat(h.latencyMs, h.dropRate, root.recentOutages, h.ts, h.intervalS, 8) : []
+                  cells: h ? Model.clockLatencyHeat(h.latencyMs, h.dropRate, root.recentOutages, h.ts, h.intervalS, 8, root.panelNowS) : []
                   linkedRange: root.hoveredOutage
                 }
               }

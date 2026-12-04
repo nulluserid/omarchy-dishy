@@ -482,9 +482,11 @@ function fmtClock(tsS, withSeconds) {
 
 // Per-bucket latency heat (in standard deviations above the window mean),
 // drop fraction, and outage overlap on fixed wall-clock buckets aligned to
-// endTs (matching clockBucketStats). Each cell holds { startTs, endTs, avg,
-// max, z, drop, outage, cause, outageDurS } or null when empty.
-function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, bucketS) {
+// endTs (matching clockBucketStats). liveNowS (optional) supplies the current
+// wall clock for ongoing outage durations even when endTs (h.ts) is frozen
+// during an RPC outage. Each cell holds { startTs, endTs, avg, max, z, drop,
+// outage, cause, outageDurS } or null when empty.
+function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, bucketS, liveNowS) {
   var n = Array.isArray(latSeries) ? latSeries.length : 0
   if (!n) return []
   var stepS = num(intervalS, 1)
@@ -546,12 +548,15 @@ function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, buck
   if (Array.isArray(outages)) {
     var winStart = firstBucket * winS
     var winEnd = (lastBucket + 1) * winS
+    var liveNow = num(liveNowS)
+    if (liveNow === null) liveNow = end
+    var parseCeil = Math.max(end, liveNow)
     for (var oi = 0; oi < outages.length && oi < 20; oi++) {
       var o = outages[oi]
       if (!o || typeof o !== "object") continue
-      var oStart = outageStartUnix(o.start, end)
+      var oStart = outageStartUnix(o.start, parseCeil)
       if (oStart === null) continue
-      var oDur = o.ongoing ? Math.max(1, Math.round(end - oStart)) : Math.max(1, num(o.durS, 1))
+      var oDur = o.ongoing ? Math.max(1, Math.round(liveNow - oStart)) : Math.max(1, num(o.durS, 1))
       var oEnd = oStart + oDur
       if (oEnd <= winStart || oStart >= winEnd) continue
       var oCause = o.cause ? formatOutageCause(o.cause) : "Outage"
