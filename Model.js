@@ -699,29 +699,6 @@ function hasPower(hist) {
   return false
 }
 
-// Unix timestamp (seconds) of the newest finite numeric (non-null) latencyMs
-// sample in a validated hist.json object, or 0 when none exists. Proves the
-// dish answered pings (ONLINE) at that timestamp even on a cold panel open
-// during a single missed poll.
-function lastAnsweredPingTs(hist) {
-  if (!hist || typeof hist !== "object") return 0
-  var lat = Array.isArray(hist.latencyMs) ? hist.latencyMs : null
-  if (!lat || !lat.length) return 0
-  var end = num(hist.ts)
-  if (end === null || end <= 0) return 0
-  var stepS = num(hist.intervalS, 1)
-  if (stepS === null || stepS <= 0) stepS = 1
-  var n = lat.length
-  for (var i = n - 1; i >= 0; i--) {
-    var v = lat[i]
-    if (typeof v === "number" && isFinite(v)) {
-      var ts = end - (n - 1 - i) * stepS
-      return ts > 0 ? ts : 0
-    }
-  }
-  return 0
-}
-
 // hist.json `map` as ObsMap draws it — {rows, cols, maxThetaDeg, snr} with
 // rows/cols integers in 1..MAX_MAP_DIM and snr exactly rows*cols finite
 // values in [-1, 1] — or null. maxThetaDeg is the map's own finite number,

@@ -152,7 +152,7 @@ Panel {
   }
   function reloadEvents() {
     root.recordOnlineWatermark()
-    var recTs = Math.max(root.lastOnlineTs, Model.lastAnsweredPingTs(root.h))
+    var recTs = root.lastOnlineTs
     try {
       eventsFile.reload()
       var raw = eventsFile.text()
