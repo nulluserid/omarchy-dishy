@@ -551,7 +551,7 @@ function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, buck
       if (!o || typeof o !== "object") continue
       var oStart = outageStartUnix(o.start, end)
       if (oStart === null) continue
-      var oDur = Math.max(1, num(o.durS, 1))
+      var oDur = o.ongoing ? Math.max(1, Math.round(end - oStart)) : Math.max(1, num(o.durS, 1))
       var oEnd = oStart + oDur
       if (oEnd <= winStart || oStart >= winEnd) continue
       var oCause = o.cause ? formatOutageCause(o.cause) : "Outage"
@@ -907,9 +907,13 @@ function bucketDaySeries(values, dayDrops, buckets) {
 // outage_start) from events.jsonl within the last windowS seconds (default 24h),
 // and annotate outages that coincide with `install_pending` clearing (software
 // update reboot) or a `BOOTING` state transition (reboot).
+// Unmatched outage_start entries (e.g. daemon restarted mid-outage, losing its
+// in-memory openOutage) are reconciled against newer recovery events
+// (state_change -> ONLINE or dish_switch) or fresh status (isOnlineNow) so
+// recovered links never produce ghost ongoing outages over healthy time.
 // Walks backwards from the end of the file with bounded line/size caps so even
 // a full 512 KB log stays O(recent lines) on the GUI thread.
-function parseRecentEventOutages(text, nowS, windowS) {
+function parseRecentEventOutages(text, nowS, windowS, isOnlineNow) {
   if (!text) return []
   var raw = String(text)
   if (raw.length > MAX_EVENTS_CHARS) return []
@@ -921,6 +925,7 @@ function parseRecentEventOutages(text, nowS, windowS) {
   var updateClearedTs = []
   var bootingTs = []
   var latestEndTs = -1
+  var nextRecoveryTs = null
   var scanned = 0
   var pos = raw.length
   while (pos > 0 && scanned < 512 && out.length < 32) {
@@ -936,8 +941,11 @@ function parseRecentEventOutages(text, nowS, windowS) {
     if (ts < scanCutoff) break
     if (ev.type === "alert_cleared" && ev.id === "install_pending") {
       updateClearedTs.push(ts)
-    } else if (ev.type === "state_change" && (ev.to === "BOOTING" || ev.from === "BOOTING")) {
-      bootingTs.push(ts)
+    } else if (ev.type === "state_change") {
+      if (ev.to === "BOOTING" || ev.from === "BOOTING") bootingTs.push(ts)
+      if (ev.to === "ONLINE") nextRecoveryTs = ts
+    } else if (ev.type === "dish_switch") {
+      nextRecoveryTs = ts
     } else if (ev.type === "outage_end") {
       var dur = Math.max(1, num(ev.durS, 1))
       var start = ts - dur
@@ -960,20 +968,36 @@ function parseRecentEventOutages(text, nowS, windowS) {
       if (ts < cutoff) continue
       // Include a trailing outage_start only if no newer outage_end closed it.
       if (latestEndTs < ts) {
-        var openDur = Math.max(1, Math.round(now - ts))
         var openCause = String(ev.cause || "OFFLINE")
-        out.push({
-          start: ts,
-          end: Math.max(ts + 1, now),
-          durS: openDur,
-          cause: openCause,
-          label: formatOutageCause(openCause),
-          leftNetwork: isLeftNetworkCause(openCause),
-          softwareUpdate: false,
-          reboot: false,
-          ongoing: true,
-          source: "daemon"
-        })
+        if (nextRecoveryTs !== null && nextRecoveryTs >= ts) {
+          var recDur = Math.max(1, Math.round(nextRecoveryTs - ts))
+          out.push({
+            start: ts,
+            end: nextRecoveryTs,
+            durS: recDur,
+            cause: openCause,
+            label: formatOutageCause(openCause),
+            leftNetwork: isLeftNetworkCause(openCause),
+            softwareUpdate: false,
+            reboot: false,
+            ongoing: false,
+            source: "daemon"
+          })
+        } else if (isOnlineNow !== true) {
+          var openDur = Math.max(1, Math.round(now - ts))
+          out.push({
+            start: ts,
+            end: Math.max(ts + 1, now),
+            durS: openDur,
+            cause: openCause,
+            label: formatOutageCause(openCause),
+            leftNetwork: isLeftNetworkCause(openCause),
+            softwareUpdate: false,
+            reboot: false,
+            ongoing: true,
+            source: "daemon"
+          })
+        }
         latestEndTs = ts
       }
     }
@@ -1070,7 +1094,9 @@ function mergeOutages(dishOutages, eventOutages, nowS) {
 
 // True when two mergeOutages() lists contain the same entries in order.
 // Used by Panel.qml to avoid replacing root.recentOutages (and tearing down
-// Repeater delegates / hover state) on unchanged 2 s ticks.
+// Repeater delegates / hover state) on unchanged 2 s ticks. For ongoing
+// outages, elapsed time is computed live from the panel clock so end/durS
+// differences alone do not replace the model.
 function sameOutages(a, b) {
   if (!a || !b) return !a && !b
   if (a.length !== b.length) return false
@@ -1080,9 +1106,14 @@ function sameOutages(a, b) {
       if (x !== y) return false
       continue
     }
-    if (x.start !== y.start || x.end !== y.end || x.durS !== y.durS
-        || x.label !== y.label || !!x.leftNetwork !== !!y.leftNetwork
-        || !!x.ongoing !== !!y.ongoing || x.source !== y.source) {
+    var xOngoing = !!x.ongoing
+    var yOngoing = !!y.ongoing
+    if (x.start !== y.start || x.label !== y.label
+        || !!x.leftNetwork !== !!y.leftNetwork
+        || xOngoing !== yOngoing || x.source !== y.source) {
+      return false
+    }
+    if (!xOngoing && (x.end !== y.end || x.durS !== y.durS)) {
       return false
     }
   }
@@ -1142,7 +1173,7 @@ function dayOutageBins(dayDrops, outages, nowS, buckets) {
       if (!o || typeof o !== "object") continue
       var oStart = outageStartUnix(o.start, now)
       if (oStart === null) continue
-      var oDur = Math.max(1, num(o.durS, 1))
+      var oDur = o.ongoing ? Math.max(1, Math.round(now - oStart)) : Math.max(1, num(o.durS, 1))
       var oEnd = oStart + oDur
       if (oEnd <= winStart || oStart >= winEnd) continue
       var oCause = o.label || (o.cause ? formatOutageCause(o.cause) : "Outage")

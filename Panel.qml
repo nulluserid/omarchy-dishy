@@ -60,6 +60,11 @@ Panel {
     : level === "bad" ? Commons.Color.urgent
     : Qt.hsla(0, 0, Commons.Color.muted.hslLightness, 1)
   readonly property bool hasData: s !== null && !sStale
+  readonly property bool isOnlineNow: root.hasData && !!root.s && root.s.state === "ONLINE"
+  // Live wall-clock seconds updated on open() and at the top of every 2 s tick
+  // so ongoing outage durations, "ago" timestamps, and the Last 24h strip keep
+  // advancing even when hist.json's h.ts freezes during an RPC outage.
+  property real panelNowS: Math.floor(Date.now() / 1000)
 
   // The header's alert row, as chips: the alert labels that fit beside the
   // title, "+N more" for the rest, then the update notice (Model.fitChips).
@@ -116,16 +121,17 @@ Panel {
   // events.jsonl: daemon-recorded offline / left-network transitions over the
   // last 24 h, merged with hist.json's dish outages so router/dish reboots
   // appear alongside dish-reported events even after the dish ring resets.
-  // Raw file text is cached so unchanged 2 s ticks skip reparsing unless an
-  // ongoing outage needs its elapsed duration refreshed; recentOutages is
-  // updated only when Model.sameOutages() detects a real change so Repeater
-  // delegates and row hover state survive 2 s ticks.
+  // Raw file text and current ONLINE state are cached so unchanged 2 s ticks
+  // skip reparsing (ongoing outage durations are computed live from panelNowS);
+  // recentOutages is updated only when Model.sameOutages() detects a real
+  // change so Repeater delegates and row hover state survive 2 s ticks.
   property var eventOutages: []
   property string eventsRawCache: ""
+  property bool eventsOnlineCache: false
   property var recentOutages: []
   function refreshRecentOutages() {
     var next = Model.mergeOutages(
-      root.h ? root.h.outages : [], root.eventOutages, root.h ? root.h.ts : root.dayNowS)
+      root.h ? root.h.outages : [], root.eventOutages, root.panelNowS)
     if (!Model.sameOutages(root.recentOutages, next)) root.recentOutages = next
   }
   function reloadEvents() {
@@ -133,21 +139,16 @@ Panel {
       eventsFile.reload()
       var raw = eventsFile.text()
       if (raw === null || raw === undefined) raw = ""
-      var hasOngoing = false
-      for (var i = 0; i < root.eventOutages.length; i++) {
-        if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
-          hasOngoing = true
-          break
-        }
-      }
-      if (raw !== root.eventsRawCache || hasOngoing) {
+      if (raw !== root.eventsRawCache || root.isOnlineNow !== root.eventsOnlineCache) {
         root.eventsRawCache = raw
+        root.eventsOnlineCache = root.isOnlineNow
         root.eventOutages = raw !== ""
-          ? Model.parseRecentEventOutages(raw, root.h ? root.h.ts : Math.floor(Date.now() / 1000))
+          ? Model.parseRecentEventOutages(raw, root.panelNowS, undefined, root.isOnlineNow)
           : []
       }
     } catch (e) {
       root.eventsRawCache = ""
+      root.eventsOnlineCache = false
       root.eventOutages = []
     }
     root.refreshRecentOutages()
@@ -222,7 +223,6 @@ Panel {
       root.prevDayLoadedPath = prevPath
     }
     root.dayData = root.dayPath !== "" ? root.readDay(dayFile, root.dayIso) : null
-    root.dayNowS = Math.floor(now.getTime() / 1000)
     var next = Model.rolling24h(root.prevDayData, root.dayData, cur)
     if (!Model.sameSeries(root.daySeries, next)) root.daySeries = next
     var nextDrops = Model.rolling24hDrops(root.prevDayData, root.dayData, cur)
@@ -238,7 +238,6 @@ Panel {
   // parse yields a fresh, identical series.
   property var daySeries: []
   property var dayDropSeries: []
-  property real dayNowS: Math.floor(Date.now() / 1000)
 
   // Shared chart-well surface tokens derived from the active foreground so
   // every graph shares the same subtle recessed frame on dark and light themes.
@@ -292,13 +291,17 @@ Panel {
     ctl.running = true
   }
 
-  function open() { root.controller.show() }
+  function open() {
+    root.panelNowS = Math.floor(Date.now() / 1000)
+    root.controller.show()
+  }
   function close() {
     root.controller.hide()
     root.h = null
     root.map = null
     root.eventOutages = []
     root.eventsRawCache = ""
+    root.eventsOnlineCache = false
     root.recentOutages = []
     // Day files are parsed only while open. Yesterday's cached parse goes
     // with its path, so reopening reads it afresh.
@@ -826,7 +829,7 @@ Panel {
               mode: "envelope"
               bars: Model.bucketDaySeries(root.daySeries, root.dayDropSeries, dayBins)
               outageStrip: Model.dayOutageBins(
-                root.dayDropSeries, root.recentOutages, h ? h.ts : root.dayNowS, dayBins)
+                root.dayDropSeries, root.recentOutages, root.panelNowS, dayBins)
               linkedRange: root.hoveredOutage
               guides: root.dayGuides
               autoScale: true
@@ -908,7 +911,7 @@ Panel {
               font.pixelSize: Style.font.bodySmall
               text: {
                 var list = root.recentOutages.slice(0, 6)
-                var ref = h ? h.ts : root.dayNowS
+                var ref = root.panelNowS
                 var longest = ""
                 for (var i = 0; i < list.length; i++) {
                   var s = Model.agoText(list[i].start, ref)
@@ -939,7 +942,7 @@ Panel {
               Rectangle {
                 id: outRow
                 required property var modelData
-                readonly property real refNow: h ? h.ts : root.dayNowS
+                readonly property real refNow: root.panelNowS
                 readonly property real colGap: Style.space(16)
                 readonly property real agoW: Math.ceil(outAgoMetrics.advanceWidth) + Style.space(2)
                 readonly property real durW: Math.ceil(outDurMetrics.advanceWidth) + Style.space(2)
@@ -1017,7 +1020,8 @@ Panel {
                     root.hoveredOutage = {
                       start: outRow.modelData.start,
                       end: outRow.modelData.end,
-                      leftNetwork: !!outRow.modelData.leftNetwork
+                      leftNetwork: !!outRow.modelData.leftNetwork,
+                      ongoing: !!outRow.modelData.ongoing
                     }
                   }
                   onExited: {
@@ -1245,6 +1249,7 @@ Panel {
     repeat: true
     triggeredOnStart: true
     onTriggered: {
+      root.panelNowS = Math.floor(Date.now() / 1000)
       root.reloadHist()
       root.reloadEvents()
       root.reloadDay()
@@ -1569,14 +1574,18 @@ Panel {
     property color trackColor: root.fg
     property int hoverIdx: -1
     property real hoverX: 0
+    readonly property real linkedEnd: linkedRange
+      ? (linkedRange.ongoing ? Math.max(linkedRange.start + 1, root.panelNowS) : linkedRange.end)
+      : 0
     readonly property var linkedSpan: {
       if (!linkedRange) return null
       var list = flags || []
+      var endTs = linkedEnd
       var first = -1, last = -1
       for (var i = 0; i < list.length; i++) {
         var e = list[i]
         if (e && typeof e === "object" && e.startTs !== null && e.endTs !== null
-            && linkedRange.start < e.endTs && linkedRange.end > e.startTs) {
+            && linkedRange.start < e.endTs && endTs > e.startTs) {
           if (first < 0) first = i
           last = i
         }
@@ -1594,6 +1603,7 @@ Panel {
 
     onFlagsChanged: requestPaint()
     onLinkedRangeChanged: requestPaint()
+    onLinkedEndChanged: requestPaint()
     onAlertColorChanged: requestPaint()
     onTrackColorChanged: requestPaint()
     onHoverIdxChanged: requestPaint()
@@ -1643,12 +1653,13 @@ Panel {
         }
       }
       if (linkedRange) {
+        var linkedEndTs = linkedEnd
         ctx.strokeStyle = rgbaCss(trackColor, 0.95)
         ctx.lineWidth = 1.5
         for (var j = 0; j < n; j++) {
           var le = list[j]
           if (le && typeof le === "object" && le.startTs !== null && le.endTs !== null
-              && linkedRange.start < le.endTs && linkedRange.end > le.startTs) {
+              && linkedRange.start < le.endTs && linkedEndTs > le.startTs) {
             var isNoData = le.state === 1 || (linkedRange.leftNetwork && le.state !== 2)
             ctx.fillStyle = isNoData ? rgbaCss(trackColor, 0.48) : rgbaCss(alertColor, 1.0)
             ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
@@ -1699,13 +1710,17 @@ Panel {
     property color trackColor: root.fg
     property int hoverIdx: -1
     property real hoverX: 0
+    readonly property real linkedEnd: linkedRange
+      ? (linkedRange.ongoing ? Math.max(linkedRange.start + 1, root.panelNowS) : linkedRange.end)
+      : 0
     readonly property int linkedIdx: {
       if (!linkedRange) return -1
       var list = cells || []
+      var endTs = linkedEnd
       for (var i = 0; i < list.length; i++) {
         var c = list[i]
         if (c && c.startTs !== null && c.endTs !== null
-            && linkedRange.start < c.endTs && linkedRange.end > c.startTs)
+            && linkedRange.start < c.endTs && endTs > c.startTs)
           return i
       }
       return -1
@@ -1719,6 +1734,7 @@ Panel {
 
     onCellsChanged: requestPaint()
     onLinkedRangeChanged: requestPaint()
+    onLinkedEndChanged: requestPaint()
     onNormalColorChanged: requestPaint()
     onAlertColorChanged: requestPaint()
     onTrackColorChanged: requestPaint()
@@ -1777,12 +1793,13 @@ Panel {
         }
       }
       if (linkedRange) {
+        var linkedEndTs = linkedEnd
         ctx.strokeStyle = rgbaCss(trackColor, 0.95)
         ctx.lineWidth = 1.5
         for (var j = 0; j < n; j++) {
           var lc = list[j]
           if (lc && lc.startTs !== null && lc.endTs !== null
-              && linkedRange.start < lc.endTs && linkedRange.end > lc.startTs) {
+              && linkedRange.start < lc.endTs && linkedEndTs > lc.startTs) {
             ctx.fillStyle = rgbaCss(alertColor, 1.0)
             ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
             ctx.strokeRect(j * cellW + 0.5, 0.5, Math.max(3, Math.ceil(cellW) - 1), Math.max(1, height - 1))
