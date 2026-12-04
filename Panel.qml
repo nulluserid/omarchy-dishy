@@ -104,6 +104,22 @@ Panel {
     if (!Model.sameMap(root.map, next)) root.map = next
   }
 
+  // events.jsonl: daemon-recorded offline / left-network transitions over the
+  // last 24 h, merged with hist.json's dish outages so router/dish reboots
+  // appear alongside dish-reported events even after the dish ring resets.
+  property var eventOutages: []
+  function reloadEvents() {
+    try {
+      eventsFile.reload()
+      root.eventOutages = Model.parseRecentEventOutages(
+        eventsFile.text(), h ? h.ts : Math.floor(Date.now() / 1000))
+    } catch (e) {
+      root.eventOutages = []
+    }
+  }
+  readonly property var recentOutages: Model.mergeOutages(
+    h ? h.outages : [], root.eventOutages, h ? h.ts : root.dayNowS)
+
   // day-YYYYMMDD.json: per-minute day aggregates, read only while open;
   // null = missing, unreadable, oversize, or not a day file of the day
   // asked for (Model.validDay) — then that day reads as no data.
@@ -173,8 +189,11 @@ Panel {
       root.prevDayLoadedPath = prevPath
     }
     root.dayData = root.dayPath !== "" ? root.readDay(dayFile, root.dayIso) : null
+    root.dayNowS = Math.floor(now.getTime() / 1000)
     var next = Model.rolling24h(root.prevDayData, root.dayData, cur)
     if (!Model.sameSeries(root.daySeries, next)) root.daySeries = next
+    var nextDrops = Model.rolling24hDrops(root.prevDayData, root.dayData, cur)
+    if (!Model.sameSeries(root.dayDropSeries, nextDrops)) root.dayDropSeries = nextDrops
   }
 
   // The last 24 hours of typical downlink, one entry per minute with "now"
@@ -185,12 +204,25 @@ Panel {
   // sliding at a minute boundary — and not on every 2 s reload, whose
   // parse yields a fresh, identical series.
   property var daySeries: []
+  property var dayDropSeries: []
+  property real dayNowS: Math.floor(Date.now() / 1000)
+
+  // Shared chart-well surface tokens derived from the active foreground so
+  // every graph shares the same subtle recessed frame on dark and light themes.
+  readonly property color plotBg: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035)
+  readonly property color plotBorder: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.13)
+  readonly property color plotScaleColor: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
+  readonly property int plotRadius: Math.min(Style.cornerRadius, Style.space(4))
 
   // The window's average and peak, for the section's value line.
   readonly property var dayStats: Model.seriesStats(root.daySeries)
+  readonly property var dayGuides: root.dayStats && root.dayStats.avg !== null
+    ? [{ value: root.dayStats.avg, color: String(root.fg), alpha: 0.45 }]
+    : []
 
   // Dish controls (dial-on-demand CLI). Each button needs an inline
   // two-step confirm before anything is spawned; nothing auto-fires.
+  property var hoveredOutage: null
   property string armedAction: ""
   property bool ctlBusy: false
   property bool ctlFailed: false
@@ -232,6 +264,7 @@ Panel {
     root.controller.hide()
     root.h = null
     root.map = null
+    root.eventOutages = []
     // Day files are parsed only while open. Yesterday's cached parse goes
     // with its path, so reopening reads it afresh.
     root.dayData = null
@@ -239,6 +272,7 @@ Panel {
     root.prevDayLoadedPath = ""
     root.ctlResult = ""
     root.armedAction = ""
+    root.hoveredOutage = null
   }
   function toggle() { root.opened ? root.close() : root.open() }
 
@@ -247,39 +281,39 @@ Panel {
     dashScroll.contentY = Math.max(0, Math.min(max, dashScroll.contentY + dy * 80))
   }
 
-  // p50/p95: lat5m when fresh, else derived from the series. They are drawn
-  // as dashed guides and named once, in the latency header, instead of over
-  // the plot's newest samples.
+  // mean/p50/p95: lat5m when fresh, else derived from the series. The mean is
+  // drawn as a single dashed guide across the latency envelope.
   readonly property var latencyP: {
     var lat = s && s.lat5m ? s.lat5m : {}
     var series = h ? h.latencyMs : []
     return {
+      mean: lat.mean !== undefined && lat.mean !== null ? lat.mean : Model.seriesStats(series).avg,
       p50: lat.p50 !== undefined && lat.p50 !== null ? lat.p50 : Model.percentile(series, 50),
       p95: lat.p95 !== undefined && lat.p95 !== null ? lat.p95 : Model.percentile(series, 95)
     }
   }
-  readonly property var latencyGuides: {
-    var g = []
-    if (latencyP.p50 !== null) g.push({ value: latencyP.p50, color: String(root.dim) })
-    if (latencyP.p95 !== null) g.push({ value: latencyP.p95, color: Model.WARN_HEX })
-    return g
-  }
-  // "p50 24 · p95 26 ms": only the guides there are, the unit once.
+  readonly property var latencyGuides: latencyP.mean !== null
+    ? [{ value: latencyP.mean, color: String(root.fg), alpha: 0.55 }]
+    : []
+  // "avg 22 · p95 26 ms": only the stats there are, the unit once.
   readonly property string latencyGuideText: {
     var parts = []
-    if (latencyP.p50 !== null) parts.push("p50 " + Math.round(latencyP.p50))
+    if (latencyP.mean !== null) parts.push("avg " + Math.round(latencyP.mean))
     if (latencyP.p95 !== null) parts.push("p95 " + Math.round(latencyP.p95))
     return parts.length ? parts.join(" · ") + " ms" : ""
   }
 
-  // One shared y-scale for down+up so the two series are comparable.
-  readonly property real throughputMax: {
-    var m = 1
-    var down = h ? h.downMbps : []
-    var up = h ? h.upMbps : []
-    for (var i = 0; i < down.length; i++) if (down[i] > m) m = down[i]
-    for (var j = 0; j < up.length; j++) if (up[j] > m) m = up[j]
-    return m
+  // One shared y-scale for down+up so the two series are comparable, plus
+  // 15-minute peaks for the throughput footer beside latency's drop summary.
+  readonly property var downPeak15m: Model.peak(h ? h.downMbps : [])
+  readonly property var upPeak15m: Model.peak(h ? h.upMbps : [])
+  readonly property real throughputMax: Math.max(1, root.downPeak15m || 0, root.upPeak15m || 0)
+  readonly property string throughputPeakText: {
+    if (root.downPeak15m !== null && root.upPeak15m !== null)
+      return "peak ↓" + Model.mbpsText(root.downPeak15m) + " · ↑" + Model.fmtMbps(root.upPeak15m)
+    if (root.downPeak15m !== null) return "peak ↓" + Model.fmtMbps(root.downPeak15m)
+    if (root.upPeak15m !== null) return "peak ↑" + Model.fmtMbps(root.upPeak15m)
+    return ""
   }
 
   // Whether the dish meters power — hist.json has a sample above zero
@@ -301,9 +335,10 @@ Panel {
     // does instead of holding a fixed height with an empty band under it.
     // Until the daemon answers, it is sized to the two waiting lines.
     // The cap is the card's, the shell's 32 px of padding and border
-    // included: 512 leaves the dashboard 480.
+    // included: 620 keeps the dashboard (including Controls) visible with up to
+    // 6 recent outages while still clamping to the screen via PopupCard.
     contentHeight: panel.fittedContentHeight(
-      root.hasData ? dashColumn.implicitHeight : waitingColumn.implicitHeight, Style.space(512))
+      root.hasData ? dashColumn.implicitHeight : waitingColumn.implicitHeight, Style.space(620))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -477,9 +512,9 @@ Panel {
           // filling the plot; over the last 24 hours 100 Mbps; and 60 W.
           Row {
             width: parent.width
-            spacing: Style.space(10)
+            spacing: Style.space(14)
 
-            // Latency: plot, drop strip, drops line.
+            // Latency: framed plot with integrated drop strip + drops footer.
             Column {
               width: (parent.width - parent.spacing) / 2
               spacing: Style.space(3)
@@ -521,32 +556,104 @@ Panel {
                 }
               }
 
-              Sparkline {
+              Rectangle {
                 width: parent.width
-                height: Style.space(46)
-                values: Model.decimate(h ? h.latencyMs : [], width)
-                guides: root.latencyGuides
-                autoScale: true
-                maxValue: 50
-                lineColor: Commons.Color.accent
+                height: Style.space(54)
+                radius: root.plotRadius
+                color: root.plotBg
+                border.width: 1
+                border.color: root.plotBorder
+                clip: true
+
+                Sparkline {
+                  id: latPlot
+                  anchors.top: parent.top
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.bottom: dropDivider.top
+                  anchors.margins: 1
+                  anchors.bottomMargin: 0
+                  mode: "envelope"
+                  bars: h ? Model.clockBucketStats(h.latencyMs, h.ts, h.intervalS, 8) : []
+                  guides: root.latencyGuides
+                  autoScale: true
+                  maxValue: 50
+                  lineColor: Commons.Color.accent
+                  lineW: 1.55
+                  showGrid: true
+                  gridColumns: 3
+                  gridColor: root.fg
+                  showLiveDot: true
+                  padX: 3
+                }
+
+                PlotScaleLabel {
+                  text: Math.round(latPlot.effectiveMax) + " ms"
+                }
+
+                Rectangle {
+                  visible: heatStrip.linkedIdx >= 0 && heatStrip.cells && heatStrip.cells.length > 0
+                  anchors.top: latPlot.top
+                  anchors.bottom: dropDivider.top
+                  x: 1 + Math.round((heatStrip.linkedIdx + 0.5) * (heatStrip.width / Math.max(1, heatStrip.cells ? heatStrip.cells.length : 1)))
+                  width: 1
+                  color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.55)
+                  z: 1
+                }
+
+                Rectangle {
+                  id: dropDivider
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.bottom: heatStrip.top
+                  anchors.leftMargin: 1
+                  anchors.rightMargin: 1
+                  height: 1
+                  color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
+                }
+
+                LatencyHeatStrip {
+                  id: heatStrip
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  anchors.margins: 1
+                  anchors.topMargin: 0
+                  height: Style.space(6)
+                  cells: h ? Model.clockLatencyHeat(h.latencyMs, h.dropRate, root.recentOutages, h.ts, h.intervalS, 8) : []
+                  linkedRange: root.hoveredOutage
+                }
               }
 
-              DropStrip {
+              Item {
                 width: parent.width
-                drops: h ? h.dropRate : []
-              }
+                height: Math.max(latFooterLeft.implicitHeight, latFooterRight.implicitHeight)
 
-              Text {
-                width: parent.width
-                text: root.hasData && s.drop15m
-                  ? "drops " + Model.fmtPct(s.drop15m.ratio * 100, 2) + " · "
-                    + (s.drop15m.count15m || 0) + " events · " + Model.humanDur(s.drop15m.totalOutageS) + " out"
-                  : ""
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                Text {
+                  id: latFooterLeft
+                  anchors.left: parent.left
+                  width: Math.max(0, parent.width - latFooterRight.implicitWidth - Style.space(6))
+                  text: root.hasData && s.drop15m
+                    ? "drops " + Model.fmtPct(s.drop15m.ratio * 100, 2) + " · "
+                      + (s.drop15m.count15m || 0) + " events · " + Model.humanDur(s.drop15m.totalOutageS) + " out"
+                    : ""
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Text {
+                  id: latFooterRight
+                  anchors.right: parent.right
+                  anchors.baseline: latFooterLeft.baseline
+                  text: "15m"
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
               }
             }
 
@@ -596,44 +703,106 @@ Panel {
                 }
               }
 
-              Item {
+              Rectangle {
                 width: parent.width
-                height: Style.space(46)
+                height: Style.space(54)
+                radius: root.plotRadius
+                color: root.plotBg
+                border.width: 1
+                border.color: root.plotBorder
+                clip: true
 
                 Sparkline {
+                  id: downPlot
                   anchors.fill: parent
-                  values: Model.decimate(h ? h.downMbps : [], width)
+                  anchors.margins: 1
+                  mode: "envelope"
+                  bars: h ? Model.clockBucketStats(h.downMbps, h.ts, h.intervalS, 8) : []
                   maxValue: Math.max(root.throughputMax, 100)
                   lineColor: Commons.Color.accent
-                  area: true
+                  lineW: 1.55
+                  showGrid: true
+                  gridColumns: 3
+                  gridColor: root.fg
+                  showLiveDot: true
+                  padX: 3
                 }
 
                 Sparkline {
                   anchors.fill: parent
-                  values: Model.decimate(h ? h.upMbps : [], width)
+                  anchors.margins: 1
+                  values: h ? Model.bucketAvgs(Model.clockBucketStats(h.upMbps, h.ts, h.intervalS, 8)) : []
                   maxValue: Math.max(root.throughputMax, 100)
                   lineColor: root.upColor
+                  lineW: 1.15
+                  area: false
+                  showGrid: false
+                  showLiveDot: false
+                  padX: 3
+                }
+
+                PlotScaleLabel {
+                  text: Math.round(downPlot.effectiveMax) + " Mbps"
                 }
               }
 
+              Item {
+                width: parent.width
+                height: Math.max(thrFooterLeft.implicitHeight, thrFooterRight.implicitHeight)
+
+                Text {
+                  id: thrFooterLeft
+                  anchors.left: parent.left
+                  width: Math.max(0, parent.width - thrFooterRight.implicitWidth - Style.space(6))
+                  text: root.throughputPeakText
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Text {
+                  id: thrFooterRight
+                  anchors.right: parent.right
+                  anchors.baseline: thrFooterLeft.baseline
+                  text: "15m"
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
             }
           }
 
           // ---- Last 24h | Power grid ----
           Row {
             width: parent.width
-            spacing: Style.space(10)
+            spacing: Style.space(14)
 
             GraphSection {
+              readonly property int dayBins: width > Style.space(420) ? 96 : 48
               width: root.hasPower ? (parent.width - parent.spacing) / 2 : parent.width
               title: "Last 24h"
               // The window's average and peak (Model.fmtDaySummary), or a
               // dash. The live rate is the throughput header's, not here too.
               valueText: Model.fmtDaySummary(root.dayStats)
-              series: root.daySeries
+              mode: "envelope"
+              bars: Model.bucketDaySeries(root.daySeries, root.dayDropSeries, dayBins)
+              outageStrip: Model.dayOutageBins(
+                root.dayDropSeries, root.recentOutages, h ? h.ts : root.dayNowS, dayBins)
+              linkedRange: root.hoveredOutage
+              guides: root.dayGuides
               autoScale: true
               maxValue: 100
-              plotHeight: 38
+              plotHeight: 50
+              gridColumns: 4
+              scaleUnit: "Mbps"
+              emptyText: root.dayStats && root.dayStats.peak === null ? "no active traffic in last 24h" : ""
+              axisTicks: root.hasPower
+                ? ["-24h", "-12h", "now"]
+                : ["-24h", "-18h", "-12h", "-6h", "now"]
             }
 
             GraphSection {
@@ -644,10 +813,15 @@ Panel {
               // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
               valueText: Model.fmtW(root.hasData && s.live && Model.num(s.live.powerW) > 0
                 ? s.live.powerW : null)
-              series: Model.decimate(h ? h.powerW : [], width)
+              series: Model.decimate(h ? h.powerW : [], Math.max(1, width))
               autoScale: true
               maxValue: 60
-              plotHeight: 38
+              plotHeight: 50
+              area: true
+              showLiveDot: true
+              gridColumns: 3
+              scaleUnit: "W"
+              axisTicks: ["-15m", "-10m", "-5m", "now"]
             }
           }
 
@@ -655,7 +829,7 @@ Panel {
           Column {
             width: parent.width
             spacing: Style.space(2)
-            visible: !!(h && h.outages && h.outages.length > 0)
+            visible: root.recentOutages.length > 0
 
             Row {
               width: parent.width
@@ -670,7 +844,7 @@ Panel {
 
               Text {
                 anchors.baseline: outTitle.baseline
-                text: h && h.outages ? h.outages.length + " recent" : ""
+                text: root.recentOutages.length + " recent"
                 textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.fontFamily
@@ -678,23 +852,144 @@ Panel {
               }
             }
 
-            Repeater {
-              model: h && h.outages ? h.outages.slice(0, 3) : []
+            TextMetrics {
+              id: outCauseMetrics
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              text: {
+                var list = root.recentOutages.slice(0, 6)
+                var longest = ""
+                for (var i = 0; i < list.length; i++) {
+                  var lbl = String(list[i].label || "")
+                  if (lbl.length > longest.length) longest = lbl
+                }
+                return longest
+              }
+            }
 
-              Text {
+            TextMetrics {
+              id: outAgoMetrics
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              text: {
+                var list = root.recentOutages.slice(0, 6)
+                var ref = h ? h.ts : root.dayNowS
+                var longest = ""
+                for (var i = 0; i < list.length; i++) {
+                  var s = Model.agoText(list[i].start, ref)
+                  if (s.length > longest.length) longest = s
+                }
+                return longest
+              }
+            }
+
+            TextMetrics {
+              id: outDurMetrics
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              text: {
+                var list = root.recentOutages.slice(0, 6)
+                var longest = ""
+                for (var i = 0; i < list.length; i++) {
+                  var s = list[i].ongoing ? "ongoing" : Model.humanDur(list[i].durS)
+                  if (s.length > longest.length) longest = s
+                }
+                return longest
+              }
+            }
+
+            Repeater {
+              model: root.recentOutages.slice(0, 6)
+
+              Rectangle {
+                id: outRow
                 required property var modelData
-                // The dish reports some old boot outages with a stale epoch
-                // (e.g. 2016); suppress the "ago" segment for those.
-                readonly property bool plausibleStart: modelData.start > 1609459200
-                width: parent.width
-                text: (modelData.cause ? Model.titleCase(modelData.cause) : "Unknown")
-                  + (plausibleStart ? " · " + Model.agoText(modelData.start, Date.now() / 1000) : "")
-                  + " · " + Model.humanDur(modelData.durS)
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: root.fg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                readonly property real refNow: h ? h.ts : root.dayNowS
+                readonly property real colGap: Style.space(16)
+                readonly property real agoW: Math.ceil(outAgoMetrics.advanceWidth) + Style.space(2)
+                readonly property real durW: Math.ceil(outDurMetrics.advanceWidth) + Style.space(2)
+                readonly property real causeW: Math.min(
+                  Math.ceil(outCauseMetrics.advanceWidth) + Style.space(2),
+                  Math.max(Style.space(90), parent.width - agoW - durW - colGap * 2 - Style.space(23)))
+                width: Math.min(parent.width, Style.space(23) + causeW + colGap * 2 + agoW + durW)
+                implicitHeight: outCause.implicitHeight + Style.space(2)
+                radius: Math.min(Style.cornerRadius, Style.space(3))
+                color: outHover.containsMouse
+                  ? Style.hoverFillFor(root.fg, Commons.Color.accent, Commons.Color.urgent)
+                  : "transparent"
+
+                Rectangle {
+                  id: outDot
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(4)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(5)
+                  height: width
+                  radius: width / 2
+                  color: outRow.modelData.leftNetwork
+                    ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.36)
+                    : Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.90)
+                }
+
+                Text {
+                  id: outCause
+                  anchors.left: outDot.right
+                  anchors.leftMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: outRow.causeW
+                  text: outRow.modelData.label
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: root.fg
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                Text {
+                  id: outAgo
+                  anchors.left: outCause.right
+                  anchors.leftMargin: outRow.colGap
+                  anchors.baseline: outCause.baseline
+                  width: outRow.agoW
+                  horizontalAlignment: Text.AlignRight
+                  text: Model.agoText(outRow.modelData.start, outRow.refNow)
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                Text {
+                  id: outDur
+                  anchors.left: outAgo.right
+                  anchors.leftMargin: outRow.colGap
+                  anchors.baseline: outCause.baseline
+                  width: outRow.durW
+                  horizontalAlignment: Text.AlignLeft
+                  text: outRow.modelData.ongoing ? "ongoing" : Model.humanDur(outRow.modelData.durS)
+                  textFormat: Text.PlainText
+                  color: root.fg
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                MouseArea {
+                  id: outHover
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  acceptedButtons: Qt.NoButton
+                  onEntered: {
+                    root.hoveredOutage = {
+                      start: outRow.modelData.start,
+                      end: outRow.modelData.end,
+                      leftNetwork: !!outRow.modelData.leftNetwork
+                    }
+                  }
+                  onExited: {
+                    if (root.hoveredOutage && root.hoveredOutage.start === outRow.modelData.start)
+                      root.hoveredOutage = null
+                  }
+                }
               }
             }
           }
@@ -916,6 +1211,7 @@ Panel {
     triggeredOnStart: true
     onTriggered: {
       root.reloadHist()
+      root.reloadEvents()
       root.reloadDay()
     }
   }
@@ -937,6 +1233,7 @@ Panel {
   // the first minute of the day has been written, yesterday's on a fresh
   // install — and Quickshell would log a load error on every such reload.
   FileView { id: histFile; path: root.stateDir + "/hist.json"; blockLoading: true; printErrors: false }
+  FileView { id: eventsFile; path: root.stateDir + "/events.jsonl"; preload: false; blockAllReads: true; printErrors: false }
   // The day files are read as the bar widget reads status.json (its "One
   // status reader per source"): preload off and blockAllReads on, so a
   // reload()+text() pair is one synchronous read of the file as it is now,
@@ -999,16 +1296,40 @@ Panel {
     }
   }
 
-  // Section title + current value on one line, graph below.
+  // Subtle top-left Y-scale ceiling label inside a chart well.
+  component PlotScaleLabel: Text {
+    anchors.left: parent.left
+    anchors.top: parent.top
+    anchors.leftMargin: Style.space(5)
+    anchors.topMargin: Style.space(2)
+    textFormat: Text.PlainText
+    color: root.plotScaleColor
+    font.family: root.fontFamily
+    font.pixelSize: Math.max(8, Style.font.caption - 1)
+    z: 2
+  }
+
+  // Section title + readout on one line, framed plot well + optional axis below.
   component GraphSection: Column {
     id: gs
     property string title: ""
     property string valueText: ""
+    property string mode: "line"
     property var series: []
+    property var bars: []
     property var guides: []
     property bool autoScale: false
     property real maxValue: 100
     property int plotHeight: 40
+    property bool area: true
+    property bool showLiveDot: false
+    property int gridColumns: 0
+    property string scaleUnit: ""
+    property string emptyText: ""
+    property var axisTicks: []
+    property var outageStrip: null
+    property var linkedRange: null
+    readonly property bool hasStrip: outageStrip !== null
 
     width: parent ? parent.width : 0
     spacing: Style.space(3)
@@ -1044,14 +1365,124 @@ Panel {
       }
     }
 
-    Sparkline {
+    Rectangle {
       width: parent.width
       height: Style.space(gs.plotHeight)
-      values: gs.series
-      guides: gs.guides
-      autoScale: gs.autoScale
-      maxValue: gs.maxValue
-      lineColor: Commons.Color.accent
+      radius: root.plotRadius
+      color: root.plotBg
+      border.width: 1
+      border.color: root.plotBorder
+      clip: true
+
+      Sparkline {
+        id: gsPlot
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: gs.hasStrip ? gsStripDivider.top : parent.bottom
+        anchors.margins: 1
+        anchors.bottomMargin: gs.hasStrip ? 0 : 1
+        mode: gs.mode
+        values: gs.series
+        bars: gs.bars
+        guides: gs.guides
+        autoScale: gs.autoScale
+        maxValue: gs.maxValue
+        lineColor: Commons.Color.accent
+        area: gs.area
+        showGrid: true
+        gridColumns: gs.gridColumns
+        gridColor: root.fg
+        showLiveDot: gs.showLiveDot
+        padX: gs.showLiveDot ? 3 : 2
+      }
+
+      Rectangle {
+        visible: gs.hasStrip && gsOutageStrip.linkedCenterIdx >= 0 && gsOutageStrip.flags && gsOutageStrip.flags.length > 0
+        anchors.top: gsPlot.top
+        anchors.bottom: gsStripDivider.top
+        x: 1 + Math.round(gsOutageStrip.linkedCenterIdx * (gsOutageStrip.width / Math.max(1, gsOutageStrip.flags ? gsOutageStrip.flags.length : 1)))
+        width: 1
+        color: gsOutageStrip.linkedIsNoData
+          ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
+          : Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.55)
+        z: 1
+      }
+
+      Rectangle {
+        id: gsStripDivider
+        visible: gs.hasStrip
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: gsOutageStrip.top
+        anchors.leftMargin: 1
+        anchors.rightMargin: 1
+        height: 1
+        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
+      }
+
+      OutageStrip {
+        id: gsOutageStrip
+        visible: gs.hasStrip
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 1
+        anchors.topMargin: 0
+        height: Style.space(6)
+        flags: gs.outageStrip || []
+        linkedRange: gs.linkedRange
+      }
+
+      PlotScaleLabel {
+        visible: gs.scaleUnit !== ""
+        text: Math.round(gsPlot.effectiveMax) + " " + gs.scaleUnit
+      }
+
+      Text {
+        visible: gs.emptyText !== ""
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.verticalCenter: gsPlot.verticalCenter
+        text: gs.emptyText
+        textFormat: Text.PlainText
+        color: root.plotScaleColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        z: 2
+      }
+    }
+
+    Item {
+      visible: gs.axisTicks && gs.axisTicks.length > 0
+      width: parent.width
+      height: visible ? axisProbe.implicitHeight : 0
+
+      Text {
+        id: axisProbe
+        visible: false
+        text: "now"
+        textFormat: Text.PlainText
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Repeater {
+        model: gs.axisTicks || []
+
+        Text {
+          required property string modelData
+          required property int index
+          readonly property int tickCount: gs.axisTicks ? gs.axisTicks.length : 0
+          x: tickCount <= 1 || index === 0 ? 0
+            : index === tickCount - 1 ? Math.max(0, parent.width - implicitWidth)
+            : Math.round(parent.width * (index / (tickCount - 1)) - implicitWidth / 2)
+          text: modelData
+          textFormat: Text.PlainText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
     }
   }
 
@@ -1090,27 +1521,265 @@ Panel {
     }
   }
 
-  // Thin strip: one tick per sample, red where the ping dropped.
-  component DropStrip: Canvas {
+  // Bottom outage + no-data strip aligned 1:1 with a graph's buckets:
+  //   state 0 = quiet neutral track (online & healthy, including idle)
+  //   state 1 = muted foreground tint (no data: off-network, sleep, or reboot)
+  //   state 2 = urgent color (confirmed outage or >= 5% minute drop)
+  // Hovering any block highlights it and shows a PanelToolTip explaining it.
+  component OutageStrip: Canvas {
     id: strip
-    property var drops: []
-    implicitHeight: Style.space(10)
+    property var flags: []
+    property var linkedRange: null
+    property color alertColor: Commons.Color.urgent
+    property color trackColor: root.fg
+    property int hoverIdx: -1
+    property real hoverX: 0
+    readonly property var linkedSpan: {
+      if (!linkedRange) return null
+      var list = flags || []
+      var first = -1, last = -1
+      for (var i = 0; i < list.length; i++) {
+        var e = list[i]
+        if (e && typeof e === "object" && e.startTs !== null && e.endTs !== null
+            && linkedRange.start < e.endTs && linkedRange.end > e.startTs) {
+          if (first < 0) first = i
+          last = i
+        }
+      }
+      return first >= 0 ? { first: first, last: last } : null
+    }
+    readonly property real linkedCenterIdx: linkedSpan ? (linkedSpan.first + linkedSpan.last + 1) * 0.5 : -1
+    readonly property bool linkedIsNoData: !!(linkedRange && linkedRange.leftNetwork)
+    readonly property string hoverText: {
+      var list = flags || []
+      if (hoverIdx < 0 || hoverIdx >= list.length) return ""
+      return Model.dayOutageTooltip(list[hoverIdx])
+    }
+    implicitHeight: Style.space(6)
 
-    onDropsChanged: requestPaint()
+    onFlagsChanged: requestPaint()
+    onLinkedRangeChanged: requestPaint()
+    onAlertColorChanged: requestPaint()
+    onTrackColorChanged: requestPaint()
+    onHoverIdxChanged: requestPaint()
     onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
     Component.onCompleted: requestPaint()
+
+    Connections {
+      target: root
+      function onOpenedChanged() { if (!root.opened) strip.hoverIdx = -1 }
+    }
+
+    function rgbaCss(c, a) {
+      return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255)
+        + "," + Math.round(c.b * 255) + "," + a + ")"
+    }
+
+    function updateHover(mx) {
+      var list = flags || []
+      if (!list.length || width <= 0) { hoverIdx = -1; return }
+      hoverX = Math.max(0, Math.min(width, mx))
+      hoverIdx = Math.max(0, Math.min(list.length - 1, Math.floor((hoverX / width) * list.length)))
+    }
 
     onPaint: {
       var ctx = getContext("2d")
       ctx.reset()
-      if (width <= 0 || height <= 0 || !drops.length) return
-      ctx.fillStyle = Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+      if (width <= 0 || height <= 0) return
+      ctx.fillStyle = rgbaCss(trackColor, 0.04)
       ctx.fillRect(0, 0, width, height)
-      var step = width / drops.length
-      ctx.fillStyle = String(Commons.Color.urgent)
-      for (var i = 0; i < drops.length; i++) {
-        if (drops[i] === 1) ctx.fillRect(i * step, 0, Math.max(1, step), height)
+      var list = flags || []
+      var n = list.length
+      if (!n) return
+      var cellW = width / n
+      var drawW = Math.max(2, cellW - 0.5)
+      var noDataFill = rgbaCss(trackColor, 0.24)
+      var outageFill = rgbaCss(alertColor, 0.92)
+      for (var i = 0; i < n; i++) {
+        var entry = list[i]
+        var state = entry && typeof entry === "object" ? entry.state : entry
+        if (state === 2) {
+          ctx.fillStyle = outageFill
+          ctx.fillRect(i * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
+        } else if (state === 1) {
+          ctx.fillStyle = noDataFill
+          ctx.fillRect(i * cellW, 0, drawW, height)
+        }
       }
+      if (linkedRange) {
+        ctx.strokeStyle = rgbaCss(trackColor, 0.95)
+        ctx.lineWidth = 1.5
+        for (var j = 0; j < n; j++) {
+          var le = list[j]
+          if (le && typeof le === "object" && le.startTs !== null && le.endTs !== null
+              && linkedRange.start < le.endTs && linkedRange.end > le.startTs) {
+            var isNoData = le.state === 1 || (linkedRange.leftNetwork && le.state !== 2)
+            ctx.fillStyle = isNoData ? rgbaCss(trackColor, 0.48) : rgbaCss(alertColor, 1.0)
+            ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
+            ctx.strokeRect(j * cellW + 0.5, 0.5, Math.max(3, Math.ceil(cellW) - 1), Math.max(1, height - 1))
+          }
+        }
+      }
+      if (hoverIdx >= 0 && hoverIdx < n && strip.hoverText !== "") {
+        ctx.strokeStyle = rgbaCss(trackColor, 0.85)
+        ctx.lineWidth = 1
+        ctx.strokeRect(hoverIdx * cellW + 0.5, 0.5, Math.max(2, cellW - 1), Math.max(1, height - 1))
+      }
+    }
+
+    MouseArea {
+      id: stripHover
+      anchors.fill: parent
+      anchors.topMargin: -Style.space(4)
+      hoverEnabled: true
+      acceptedButtons: Qt.NoButton
+      onEntered: strip.updateHover(mouseX)
+      onPositionChanged: function(mouse) { strip.updateHover(mouse.x) }
+      onExited: strip.hoverIdx = -1
+    }
+
+    PanelToolTip {
+      visible: stripHover.containsMouse && strip.hoverText !== ""
+      delay: 100
+      timeout: -1
+      fontFamily: root.fontFamily
+      text: strip.hoverText
+      x: Math.max(0, Math.min(strip.width - width, strip.hoverX - width / 2))
+      y: -height - Style.space(6)
+    }
+  }
+
+  // Bottom heatmap strip aligned 1:1 with the latency envelope bins, driven
+  // purely by theme tokens and dynamic z-scores (standard deviations above the
+  // window mean): subtle accent heat within +2σ, urgent tint above +2σ or on
+  // isolated drops, and full urgent red for outages / severe packet loss.
+  // Hovering any block highlights it and shows a PanelToolTip with details.
+  component LatencyHeatStrip: Canvas {
+    id: strip
+    property var cells: []
+    property var linkedRange: null
+    property color normalColor: Commons.Color.accent
+    property color alertColor: Commons.Color.urgent
+    property color trackColor: root.fg
+    property int hoverIdx: -1
+    property real hoverX: 0
+    readonly property int linkedIdx: {
+      if (!linkedRange) return -1
+      var list = cells || []
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i]
+        if (c && c.startTs !== null && c.endTs !== null
+            && linkedRange.start < c.endTs && linkedRange.end > c.startTs)
+          return i
+      }
+      return -1
+    }
+    readonly property string hoverText: {
+      var list = cells || []
+      if (hoverIdx < 0 || hoverIdx >= list.length) return ""
+      return Model.latencyHeatTooltip(list[hoverIdx])
+    }
+    implicitHeight: Style.space(6)
+
+    onCellsChanged: requestPaint()
+    onLinkedRangeChanged: requestPaint()
+    onNormalColorChanged: requestPaint()
+    onAlertColorChanged: requestPaint()
+    onTrackColorChanged: requestPaint()
+    onHoverIdxChanged: requestPaint()
+    onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
+    Component.onCompleted: requestPaint()
+
+    Connections {
+      target: root
+      function onOpenedChanged() { if (!root.opened) strip.hoverIdx = -1 }
+    }
+
+    function rgbaCss(c, a) {
+      return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255)
+        + "," + Math.round(c.b * 255) + "," + a + ")"
+    }
+
+    function updateHover(mx) {
+      var list = cells || []
+      if (!list.length || width <= 0) { hoverIdx = -1; return }
+      hoverX = Math.max(0, Math.min(width, mx))
+      hoverIdx = Math.max(0, Math.min(list.length - 1, Math.floor((hoverX / width) * list.length)))
+    }
+
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.reset()
+      if (width <= 0 || height <= 0) return
+      ctx.fillStyle = rgbaCss(trackColor, 0.04)
+      ctx.fillRect(0, 0, width, height)
+      var list = cells || []
+      var n = list.length
+      if (!n) return
+      var cellW = width / n
+      var drawW = Math.max(1.5, cellW - 0.5)
+      for (var i = 0; i < n; i++) {
+        var c = list[i]
+        if (!c) continue
+        var cx = i * cellW
+        if (c.outage) {
+          ctx.fillStyle = rgbaCss(alertColor, 0.95)
+          ctx.fillRect(cx, 0, Math.max(drawW, Math.ceil(cellW)), height)
+        } else if (c.drop > 0) {
+          ctx.fillStyle = rgbaCss(alertColor, 0.72)
+          ctx.fillRect(cx, 0, drawW, height)
+        } else if (c.z !== null && c.z !== undefined) {
+          if (c.z > 2.0) {
+            var u = Math.min(1, (c.z - 2.0) / 2.0)
+            ctx.fillStyle = rgbaCss(alertColor, 0.38 + u * 0.34)
+          } else {
+            var t = Math.max(0, Math.min(1, (c.z + 0.5) / 2.5))
+            ctx.fillStyle = rgbaCss(normalColor, 0.10 + t * 0.34)
+          }
+          ctx.fillRect(cx, 0, drawW, height)
+        }
+      }
+      if (linkedRange) {
+        ctx.strokeStyle = rgbaCss(trackColor, 0.95)
+        ctx.lineWidth = 1.5
+        for (var j = 0; j < n; j++) {
+          var lc = list[j]
+          if (lc && lc.startTs !== null && lc.endTs !== null
+              && linkedRange.start < lc.endTs && linkedRange.end > lc.startTs) {
+            ctx.fillStyle = rgbaCss(alertColor, 1.0)
+            ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
+            ctx.strokeRect(j * cellW + 0.5, 0.5, Math.max(3, Math.ceil(cellW) - 1), Math.max(1, height - 1))
+          }
+        }
+      }
+      if (hoverIdx >= 0 && hoverIdx < n && strip.hoverText !== "") {
+        ctx.strokeStyle = rgbaCss(trackColor, 0.85)
+        ctx.lineWidth = 1
+        ctx.strokeRect(hoverIdx * cellW + 0.5, 0.5, Math.max(2, cellW - 1), Math.max(1, height - 1))
+      }
+    }
+
+    MouseArea {
+      id: heatHover
+      anchors.fill: parent
+      anchors.topMargin: -Style.space(4)
+      hoverEnabled: true
+      acceptedButtons: Qt.NoButton
+      onEntered: strip.updateHover(mouseX)
+      onPositionChanged: function(mouse) { strip.updateHover(mouse.x) }
+      onExited: strip.hoverIdx = -1
+    }
+
+    PanelToolTip {
+      visible: heatHover.containsMouse && strip.hoverText !== ""
+      delay: 100
+      timeout: -1
+      fontFamily: root.fontFamily
+      text: strip.hoverText
+      x: Math.max(0, Math.min(strip.width - width, strip.hoverX - width / 2))
+      y: -height - Style.space(6)
     }
   }
 }
