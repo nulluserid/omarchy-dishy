@@ -25,9 +25,16 @@ Canvas {
   onSnrChanged: requestPaint()
   onRowsChanged: requestPaint()
   onColsChanged: requestPaint()
+  onMaxThetaDegChanged: requestPaint()
+  onBaseColorChanged: requestPaint()
   onWidthChanged: requestPaint()
   onHeightChanged: requestPaint()
   Component.onCompleted: requestPaint()
+
+  function rgbaCss(c, a) {
+    return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255)
+      + "," + Math.round(c.b * 255) + "," + a + ")"
+  }
 
   onPaint: {
     var ctx = getContext("2d")
@@ -51,7 +58,14 @@ Canvas {
     var ccy = (rows - 1) / 2
     var radius = Math.min(ccx, ccy)
 
+    // Subtle circular well fill matching the chart wells.
+    ctx.fillStyle = rgbaCss(baseColor, 0.04)
+    ctx.beginPath()
+    ctx.arc(cxp, cyp, r, 0, 2 * Math.PI)
+    ctx.fill()
+
     // Mapped sky: soft neutral mask per valid cell.
+    ctx.fillStyle = rgbaCss(baseColor, 0.24)
     for (var row = 0; row < rows; row++) {
       for (var col = 0; col < cols; col++) {
         var v = snr[row * cols + col]
@@ -59,14 +73,13 @@ Canvas {
         var dx = (col - ccx) / radius
         var dy = (row - ccy) / radius
         if (dx * dx + dy * dy > 1) continue
-        ctx.fillStyle = Qt.rgba(baseColor.r, baseColor.g, baseColor.b, 0.30)
         ctx.fillRect(ox + col * cw, oy + row * ch, cw + 0.5, ch + 0.5)
       }
     }
 
     // Elevation rings: 1/3 and 2/3 of the field of view (approx 30°/60°).
     ctx.lineWidth = 1
-    ctx.strokeStyle = Qt.rgba(baseColor.r, baseColor.g, baseColor.b, 0.22)
+    ctx.strokeStyle = rgbaCss(baseColor, 0.26)
     for (var band = 1; band <= 2; band++) {
       ctx.beginPath()
       ctx.arc(cxp, cyp, r * band / 3, 0, 2 * Math.PI)
@@ -80,7 +93,7 @@ Canvas {
 
     // Disc outline.
     ctx.lineWidth = 1.5
-    ctx.strokeStyle = Qt.rgba(baseColor.r, baseColor.g, baseColor.b, 0.45)
+    ctx.strokeStyle = rgbaCss(baseColor, 0.52)
     ctx.beginPath()
     ctx.arc(cxp, cyp, r, 0, 2 * Math.PI)
     ctx.stroke()

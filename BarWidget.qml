@@ -66,9 +66,13 @@ BarWidget {
   }
 
   readonly property string level: Model.level(root.statusData)
+  readonly property color barBg: root.bar && root.bar.background.a > 0.05
+    ? root.bar.background : Commons.Color.background
   // The panel maps the same levels the same way (Panel.qml stateColor).
-  readonly property color stateColor: level === "good" ? Model.OK_HEX
-    : level === "warn" ? Model.WARN_HEX
+  readonly property color stateColor: level === "good"
+    ? Model.adaptiveStatusColor("ok", barBg.r, barBg.g, barBg.b, Commons.Color.accent.hslSaturation)
+    : level === "warn"
+    ? Model.adaptiveStatusColor("warn", barBg.r, barBg.g, barBg.b, Commons.Color.accent.hslSaturation)
     : level === "bad" ? Commons.Color.urgent
     : Qt.hsla(0, 0, Commons.Color.muted.hslLightness, 1)
 
