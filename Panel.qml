@@ -23,9 +23,17 @@ Panel {
   readonly property var barIdentity: hostWidget || root
 
   readonly property color fg: root.barForeground
-  // The house dim: every core panel darkens the foreground for labels. The
-  // palette's muted is a blue on some themes, which turned every label blue.
-  readonly property color dim: Qt.darker(root.fg, 1.4)
+  readonly property color panelBg: Commons.Color.popups.background.a > 0.05
+    ? Commons.Color.popups.background : Commons.Color.background
+  readonly property bool lightSurface: Model.isLightRgb(panelBg.r, panelBg.g, panelBg.b)
+  // Alpha-based dimming works symmetrically on dark and light themes (whereas
+  // Qt.darker(fg, 1.4) makes dark text on light themes darker/stronger).
+  readonly property color dim: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, root.lightSurface ? 0.68 : 0.62)
+  // Contrast-adaptive semantic status colors (>= 4.6:1 WCAG AA against panelBg).
+  readonly property color okColor: Model.adaptiveStatusColor(
+    "ok", panelBg.r, panelBg.g, panelBg.b, Commons.Color.accent.hslSaturation)
+  readonly property color warnColor: Model.adaptiveStatusColor(
+    "warn", panelBg.r, panelBg.g, panelBg.b, Commons.Color.accent.hslSaturation)
   // The up-link series and its header value: the foreground at 55 %, beside
   // the accent-coloured downlink. It was amber, which is the attention colour.
   readonly property color upColor: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
@@ -43,12 +51,12 @@ Panel {
   readonly property var s: status ? status.statusData : null
   readonly property bool sStale: status ? status.stale : true
   readonly property string level: status ? status.level : "none"
-  // good/warn: Model.OK_HEX / Model.WARN_HEX; bad: the palette's urgent;
+  // good/warn: contrast-adaptive okColor / warnColor; bad: the palette's urgent;
   // none: the palette's muted with its colour taken out. Muted itself is a
   // tinted blue on some themes, a step from the accent — not the grey the
   // no-data dot is meant to be.
-  readonly property color stateColor: level === "good" ? Model.OK_HEX
-    : level === "warn" ? Model.WARN_HEX
+  readonly property color stateColor: level === "good" ? root.okColor
+    : level === "warn" ? root.warnColor
     : level === "bad" ? Commons.Color.urgent
     : Qt.hsla(0, 0, Commons.Color.muted.hslLightness, 1)
   readonly property bool hasData: s !== null && !sStale
@@ -261,7 +269,7 @@ Panel {
   readonly property var latencyGuides: {
     var g = []
     if (latencyP.p50 !== null) g.push({ value: latencyP.p50, color: String(root.dim) })
-    if (latencyP.p95 !== null) g.push({ value: latencyP.p95, color: Model.WARN_HEX })
+    if (latencyP.p95 !== null) g.push({ value: latencyP.p95, color: String(root.warnColor) })
     return g
   }
   // "p50 24 · p95 26 ms": only the guides there are, the unit once.
@@ -416,9 +424,9 @@ Panel {
                       width: chipFont.advanceWidth(modelData) + 2 * Style.space(6)
                       implicitHeight: chipLabel.implicitHeight + Style.space(6)
                       radius: height / 2
-                      color: "transparent"
+                      color: Qt.rgba(root.warnColor.r, root.warnColor.g, root.warnColor.b, root.lightSurface ? 0.12 : 0.14)
                       border.width: 1
-                      border.color: Model.WARN_HEX
+                      border.color: Qt.rgba(root.warnColor.r, root.warnColor.g, root.warnColor.b, root.lightSurface ? 0.65 : 0.85)
 
                       Text {
                         id: chipLabel
@@ -433,7 +441,7 @@ Panel {
                         // measured advance, so one too long for the row is
                         // never shortened: it runs over the title, to the
                         // card's edge and no further.
-                        color: Model.WARN_HEX
+                        color: root.warnColor
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.bodySmall
                       }
@@ -892,7 +900,7 @@ Panel {
               text: root.ctlResult
               textFormat: Text.PlainText
               elide: Text.ElideRight
-              color: root.ctlBusy ? root.dim : (root.ctlFailed ? Commons.Color.urgent : Model.OK_HEX)
+              color: root.ctlBusy ? root.dim : (root.ctlFailed ? Commons.Color.urgent : root.okColor)
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
             }
