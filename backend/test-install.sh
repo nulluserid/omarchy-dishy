@@ -54,11 +54,79 @@ for unsafe in "$HOME/.config/systemd/user" "$HOME/.config"; do
     test -z "$(ls -A "$HOME/.config/systemd/user")"
     chmod go-w "$unsafe"
 done
+unit_dir="$HOME/.config/systemd/user"
+unit_dst="$unit_dir/starlinkd.service"
+# A symlink at $UNIT_DST pointing to an existing file is refused; target is untouched.
+printf 'sentinel target content\n' > "$work/target.txt"
+ln -s "$work/target.txt" "$unit_dst"
+if bash "$plugin/install.sh" > "$work/symlink-live.log" 2>&1; then
+    echo "Installer accepted a symlink at $unit_dst" >&2
+    exit 1
+fi
+grep -Fq -- "$unit_dst" "$work/symlink-live.log"
+test -L "$unit_dst"
+test "$(cat "$work/target.txt")" = "sentinel target content"
+test ! -e "$HOME/systemctl-calls"
+test "$(ls -A "$unit_dir")" = "starlinkd.service"
+rm "$unit_dst"
+# A broken/dangling symlink at $UNIT_DST is refused and left untouched.
+ln -s "$work/nonexistent-target" "$unit_dst"
+if bash "$plugin/install.sh" > "$work/symlink-broken.log" 2>&1; then
+    echo "Installer accepted a broken symlink at $unit_dst" >&2
+    exit 1
+fi
+grep -Fq -- "$unit_dst" "$work/symlink-broken.log"
+test -L "$unit_dst"
+test "$(readlink "$unit_dst")" = "$work/nonexistent-target"
+test ! -e "$work/nonexistent-target"
+test ! -e "$HOME/systemctl-calls"
+test "$(ls -A "$unit_dir")" = "starlinkd.service"
+rm "$unit_dst"
+# A non-regular occupant (directory) at $UNIT_DST is refused and left untouched.
+mkdir "$unit_dst"
+printf 'keep\n' > "$unit_dst/marker"
+if bash "$plugin/install.sh" > "$work/nonregular.log" 2>&1; then
+    echo "Installer accepted a directory at $unit_dst" >&2
+    exit 1
+fi
+grep -Fq -- "$unit_dst" "$work/nonregular.log"
+test -d "$unit_dst"
+test "$(cat "$unit_dst/marker")" = "keep"
+test ! -e "$HOME/systemctl-calls"
+test "$(ls -A "$unit_dir")" = "starlinkd.service"
+rm -rf "$unit_dst"
 # A symlink to the canonical checkout is still the same physical directory.
 ln -s "$plugin" "$work/plugin-link"
 bash "$work/plugin-link/install.sh" > "$work/accepted.log" 2>&1
-cmp "$plugin/deploy/starlinkd.service" "$HOME/.config/systemd/user/starlinkd.service"
+test -f "$unit_dst"
+test ! -L "$unit_dst"
+cmp "$plugin/deploy/starlinkd.service" "$unit_dst"
+test "$(PATH=/usr/local/bin:/usr/bin:/bin stat -c '%a' "$unit_dst")" = "644"
+test "$(ls -A "$unit_dir")" = "starlinkd.service"
 test "$(wc -l < "$HOME/systemctl-calls")" -eq 4
 grep -Fxq -- '--user restart starlinkd.service' "$HOME/systemctl-calls"
+test ! -e "$HOME/decoy-calls"
+# An existing regular unit with different content is backed up and atomically replaced.
+rm -f "$HOME/systemctl-calls"
+printf '[Unit]\nDescription=old starlinkd\n' > "$unit_dst"
+chmod 0600 "$unit_dst"
+bash "$plugin/install.sh" > "$work/upgrade.log" 2>&1
+test -f "$unit_dst"
+test ! -L "$unit_dst"
+cmp "$plugin/deploy/starlinkd.service" "$unit_dst"
+test "$(PATH=/usr/local/bin:/usr/bin:/bin stat -c '%a' "$unit_dst")" = "644"
+shopt -s nullglob
+backups=("$unit_dir"/starlinkd.service.bak.*)
+shopt -u nullglob
+test "${#backups[@]}" -eq 1
+test -f "${backups[0]}"
+test ! -L "${backups[0]}"
+test "$(cat "${backups[0]}")" = $'[Unit]\nDescription=old starlinkd'
+test "$(ls -A "$unit_dir" | wc -l)" -eq 2
+if ls -A "$unit_dir" | grep -Fq 'tmp'; then
+    echo "Unexpected temp residue in $unit_dir" >&2
+    exit 1
+fi
+test "$(wc -l < "$HOME/systemctl-calls")" -eq 4
 test ! -e "$HOME/decoy-calls"
 echo 'Installer location/side-effect tests passed'

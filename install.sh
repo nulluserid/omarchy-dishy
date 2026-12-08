@@ -8,7 +8,7 @@ set -euo pipefail
 # closed PATH, refusing if any is missing.
 SYSTEMCTL="${SYSTEMCTL:-/usr/bin/systemctl}"
 export PATH=/usr/local/bin:/usr/bin:/bin
-for tool in cp cmp mkdir dirname date stat "$SYSTEMCTL"; do
+for tool in cp cmp mkdir dirname date stat mktemp chmod mv rm "$SYSTEMCTL"; do
     if ! command -v "$tool" > /dev/null; then
         echo "Refusing to install: required tool not found: $tool" >&2
         exit 1
@@ -36,8 +36,9 @@ fi
 # this user at desktop start: nothing is written until every directory from
 # the unit's own up to $HOME is ours (or root's) and closed to group/other
 # writes.
-mkdir -p "$(dirname "$UNIT_DST")"
-dir="$(dirname "$UNIT_DST")"
+unit_dir="$(dirname "$UNIT_DST")"
+mkdir -p "$unit_dir"
+dir="$unit_dir"
 while :; do
     if ! meta="$(stat -Lc '%u %a' "$dir")"; then
         echo "Refusing to install: cannot inspect $dir" >&2
@@ -61,11 +62,30 @@ while :; do
     fi
     dir="$(dirname "$dir")"
 done
+
+# Refuse to follow a symlink or overwrite a non-regular entry at $UNIT_DST.
+if [ -L "$UNIT_DST" ]; then
+    echo "Refusing to install: $UNIT_DST is a symlink — remove it before re-running install.sh" >&2
+    exit 1
+elif [ -e "$UNIT_DST" ] && [ ! -f "$UNIT_DST" ]; then
+    echo "Refusing to install: $UNIT_DST is not a regular file — move or remove it before re-running install.sh" >&2
+    exit 1
+fi
+
+tmp=
+trap 'rm -f "${tmp:-}"' EXIT
 if [ -f "$UNIT_DST" ] && ! cmp -s deploy/starlinkd.service "$UNIT_DST"; then
-    cp "$UNIT_DST" "$UNIT_DST.bak.$(date +%s)"
+    tmp="$(mktemp "$unit_dir/.starlinkd.service.bak.tmp.XXXXXX")"
+    cp --no-dereference "$UNIT_DST" "$tmp"
+    mv -f "$tmp" "$UNIT_DST.bak.$(date +%s)"
+    tmp=
     echo "note: existing starlinkd.service backed up"
 fi
-cp deploy/starlinkd.service "$UNIT_DST"
+tmp="$(mktemp "$unit_dir/.starlinkd.service.tmp.XXXXXX")"
+cp deploy/starlinkd.service "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$UNIT_DST"
+tmp=
 "$SYSTEMCTL" --user daemon-reload
 "$SYSTEMCTL" --user enable starlinkd.service
 # restart (not enable --now): a running service must re-exec to pick up an
