@@ -558,8 +558,13 @@ in any rolling hour ("Panel control socket").
 State directory: a state file is written through a uniquely named temp file
 in its own directory, so nothing planted at a predictable name is opened or
 followed; events.jsonl is opened O_NOFOLLOW and chmodded through that
-descriptor — a symlink there is refused, never followed; the files the daemon
-loads are read capped — config.json 4 KiB, daily.json 16 KiB, day-*.json
+descriptor — a symlink there is refused, never followed; `starlinkd read-events`
+reads events.jsonl strictly read-only without creating or chmodding directories
+or files (opening the state dir `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`,
+with a narrow exception for a verified private `$XDG_RUNTIME_DIR/starlinkd`
+link, and `openat` on `events.jsonl` with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`,
+requiring `S_ISREG`, matching UID, and `<= 600000` bytes in a bounded read loop);
+the files the daemon loads are read capped — config.json 4 KiB, daily.json 16 KiB, day-*.json
 256 KiB — and a larger one is treated exactly like a corrupt one; the
 dishes/ root and a partition directory are 0700 when created, adopted or
 switched to, state files are 0600 and the default state root 0700 (a

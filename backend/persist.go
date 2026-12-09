@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const maxEventBytes = 512 << 10 // rotate events.jsonl beyond this
+const (
+	maxEventBytes     = 512 << 10 // rotate events.jsonl beyond this
+	maxReadEventBytes = 600000    // read-events ceiling, matching Model.js MAX_EVENTS_CHARS
+)
 
 func stateDir() (string, error) {
 	// STARLINKD_STATE_DIR pins the whole state directory, ahead of
@@ -359,4 +362,204 @@ func openEventLog(p string) (*os.File, error) {
 		return nil, fmt.Errorf("%s is a symlink: refusing to append through it", p)
 	}
 	return f, err
+}
+
+// resolveStateDirReadOnly resolves the state directory without creating it or
+// changing its permissions (preserving 217a30d's rule for STARLINKD_STATE_DIR).
+func resolveStateDirReadOnly() (string, error) {
+	if dir := os.Getenv("STARLINKD_STATE_DIR"); dir != "" {
+		if !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("STARLINKD_STATE_DIR %q is not an absolute path", dir)
+		}
+		return filepath.Clean(dir), nil
+	}
+	base := os.Getenv("XDG_STATE_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		base = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Clean(filepath.Join(base, "starlinkd")), nil
+}
+
+// openDirNoFollowOwned opens dir read-only without following a final symlink
+// and verifies via fstat that it is a directory owned by the current UID.
+// Missing directories return (-1, false, nil).
+func openDirNoFollowOwned(dir string) (int, bool, error) {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return -1, false, nil
+		}
+		return -1, false, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		syscall.Close(fd)
+		return -1, false, err
+	}
+	if (st.Mode&syscall.S_IFMT) != syscall.S_IFDIR || int(st.Uid) != os.Getuid() {
+		syscall.Close(fd)
+		return -1, false, fmt.Errorf("%s is not a directory owned by uid %d", dir, os.Getuid())
+	}
+	return fd, true, nil
+}
+
+// resolveTrustedRuntimeStateLink resolves $XDG_RUNTIME_DIR/starlinkd only when
+// XDG_RUNTIME_DIR itself is a private directory owned by this user and the
+// link is a symlink owned by this user pointing to an absolute path.
+func resolveTrustedRuntimeStateLink(runtimeDir string) (string, error) {
+	rtfd, ok, err := openDirNoFollowOwned(runtimeDir)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("%s does not exist", runtimeDir)
+	}
+	var st syscall.Stat_t
+	err = syscall.Fstat(rtfd, &st)
+	syscall.Close(rtfd)
+	if err != nil {
+		return "", err
+	}
+	if st.Mode&0o022 != 0 {
+		return "", fmt.Errorf("%s is writable by group/others (mode %o)", runtimeDir, st.Mode&0o777)
+	}
+	link := filepath.Join(runtimeDir, stateLinkName)
+	fi, err := os.Lstat(link)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return "", fmt.Errorf("%s is not a symlink", link)
+	}
+	if lst, ok := fi.Sys().(*syscall.Stat_t); !ok || int(lst.Uid) != os.Getuid() {
+		return "", fmt.Errorf("%s is not owned by uid %d", link, os.Getuid())
+	}
+	target, err := os.Readlink(link)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		return "", fmt.Errorf("%s target %q is not an absolute path", link, target)
+	}
+	return filepath.Clean(target), nil
+}
+
+// openStateDirReadOnly opens dir as a read-only directory descriptor owned by
+// the current UID without creating it or changing its mode. A symlink at dir
+// is refused via O_NOFOLLOW, with one narrow exception for the daemon's own
+// published runtime link ($XDG_RUNTIME_DIR/starlinkd) inside a verified
+// private XDG_RUNTIME_DIR — whose resolved target is still opened O_NOFOLLOW.
+func openStateDirReadOnly(dir string) (int, bool, error) {
+	fd, ok, err := openDirNoFollowOwned(dir)
+	if err == nil {
+		return fd, ok, nil
+	}
+	if !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+		return -1, false, err
+	}
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" || !filepath.IsAbs(runtimeDir) {
+		return -1, false, err
+	}
+	cleanRuntime := filepath.Clean(runtimeDir)
+	if filepath.Clean(dir) != filepath.Join(cleanRuntime, stateLinkName) {
+		return -1, false, err
+	}
+	target, rerr := resolveTrustedRuntimeStateLink(cleanRuntime)
+	if rerr != nil {
+		return -1, false, rerr
+	}
+	return openDirNoFollowOwned(target)
+}
+
+// readFdBounded reads fd in a loop until EOF or more than maxBytes have been
+// read, guarding against both short reads and concurrent growth past the cap.
+func readFdBounded(fd int, maxBytes int64) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := syscall.Read(fd, buf)
+		if n > 0 {
+			if int64(len(out))+int64(n) > maxBytes {
+				return nil, fmt.Errorf("events.jsonl: larger than %d bytes", maxBytes)
+			}
+			out = append(out, buf[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return nil, err
+		}
+		if n == 0 {
+			return out, nil
+		}
+	}
+}
+
+// readEventsFromDirFd opens events.jsonl relative to dirfd with O_NOFOLLOW and
+// O_NONBLOCK, checks fstat for a regular file owned by this UID within
+// maxBytes, and reads it in a bounded loop. Missing files return (nil, nil).
+func readEventsFromDirFd(dirfd int, maxBytes int64) ([]byte, error) {
+	evfd, err := syscall.Openat(dirfd, "events.jsonl", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer syscall.Close(evfd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(evfd, &st); err != nil {
+		return nil, err
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+		return nil, fmt.Errorf("events.jsonl is not a regular file")
+	}
+	if int(st.Uid) != os.Getuid() {
+		return nil, fmt.Errorf("events.jsonl is not owned by uid %d", os.Getuid())
+	}
+	if st.Size < 0 || st.Size > maxBytes {
+		return nil, fmt.Errorf("events.jsonl: larger than %d bytes", maxBytes)
+	}
+	return readFdBounded(evfd, maxBytes)
+}
+
+func readEvents(maxBytes int64) ([]byte, error) {
+	dir, err := resolveStateDirReadOnly()
+	if err != nil {
+		return nil, err
+	}
+	dirfd, ok, err := openStateDirReadOnly(dir)
+	if err != nil || !ok {
+		return nil, err
+	}
+	defer syscall.Close(dirfd)
+	return readEventsFromDirFd(dirfd, maxBytes)
+}
+
+// runReadEvents implements `starlinkd read-events`: a strictly read-only,
+// non-blocking, bounded reader for events.jsonl used by the QML panel so
+// oversized or non-regular paths cannot stall the shared shell process.
+func runReadEvents(args []string) int {
+	if len(args) != 0 {
+		fmt.Fprintln(osStderr, "usage: starlinkd read-events")
+		return 2
+	}
+	data, err := readEvents(maxReadEventBytes)
+	if err != nil {
+		fmt.Fprintf(osStderr, "starlinkd: read-events: %v\n", err)
+		return 1
+	}
+	if len(data) > 0 {
+		if _, err := osStdout.Write(data); err != nil {
+			fmt.Fprintf(osStderr, "starlinkd: read-events: %v\n", err)
+			return 1
+		}
+	}
+	return 0
 }
