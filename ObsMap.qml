@@ -1,5 +1,4 @@
 import QtQuick
-import qs.Commons
 // The palette is reached as Commons.Color: Qt 6.12 ships its own `Color`
 // type, which the bare name resolves to.
 import qs.Commons as Commons
@@ -66,12 +65,12 @@ Canvas {
 
     // Mapped sky: soft neutral mask per valid cell.
     ctx.fillStyle = rgbaCss(baseColor, 0.24)
-    for (var row = 0; row < rows; row++) {
-      for (var col = 0; col < cols; col++) {
-        var v = snr[row * cols + col]
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const v = snr[row * cols + col]
         if (v === undefined || v === null || v < 0) continue
-        var dx = (col - ccx) / radius
-        var dy = (row - ccy) / radius
+        const dx = (col - ccx) / radius
+        const dy = (row - ccy) / radius
         if (dx * dx + dy * dy > 1) continue
         ctx.fillRect(ox + col * cw, oy + row * ch, cw + 0.5, ch + 0.5)
       }
@@ -80,7 +79,7 @@ Canvas {
     // Elevation rings: 1/3 and 2/3 of the field of view (approx 30°/60°).
     ctx.lineWidth = 1
     ctx.strokeStyle = rgbaCss(baseColor, 0.26)
-    for (var band = 1; band <= 2; band++) {
+    for (let band = 1; band <= 2; band++) {
       ctx.beginPath()
       ctx.arc(cxp, cyp, r * band / 3, 0, 2 * Math.PI)
       ctx.stroke()
