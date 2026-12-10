@@ -111,7 +111,7 @@ function adaptiveStatusColor(kind, bgR, bgG, bgB, accentSat) {
 var MAX_STATUS_CHARS = 65536   // status.json, ~1.5KB, parsed on every tick
 var MAX_HIST_CHARS = 786432    // hist.json, ~60KB on a real dish, ≈ 506KB at the conforming max
 var MAX_DAY_CHARS = 262144     // day-YYYYMMDD.json, 1440 minute records ≈ 110KB
-var MAX_EVENTS_CHARS = 600000  // events.jsonl, rotated at 512KB (CONTRACT.md)
+var MAX_EVENTS_CHARS = 600000  // events.jsonl, rotated at 512KB (CONTRACT.md); matches backend/persist.go maxReadEventBytes
 var MAX_CONFIG_CHARS = 4096    // config.json, a target and a dish id
 
 // The obstruction map's bound (hist.json `map`): at most MAX_MAP_DIM x

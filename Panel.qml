@@ -161,6 +161,7 @@ Panel {
     eventsProc.exited = false
     eventsProc.streamDone = false
     eventsProc.exitCode = -1
+    eventsProc.exitStatus = -1
     if (eventsProc.running) eventsProc.running = false
   }
   function applyEventsRaw(raw, ok) {
@@ -210,10 +211,15 @@ Panel {
     eventsProc.exited = false
     eventsProc.streamDone = false
     eventsProc.exitCode = -1
+    eventsProc.exitStatus = -1
     eventsProc.command = [root.binPath, "read-events"]
     eventsProc.running = true
     if (!eventsProc.running && eventsProc.active && !eventsProc.exited) {
       eventsProc.active = false
+      eventsProc.exited = false
+      eventsProc.streamDone = false
+      eventsProc.exitCode = -1
+      eventsProc.exitStatus = -1
       root.applyEventsRaw("", false)
     }
   }
@@ -1355,19 +1361,21 @@ Panel {
     property bool exited: false
     property bool streamDone: false
     property int exitCode: -1
+    property int exitStatus: -1
     command: []
     environment: ({ STARLINKD_STATE_DIR: root.stateDir })
     function maybeFinish() {
       if (!active || !exited || !streamDone) return
       var runGen = gen
-      var code = exitCode
+      var ok = exitCode === 0 && exitStatus === 0
       var text = eventsStdout.text
       active = false
       exited = false
       streamDone = false
       exitCode = -1
+      exitStatus = -1
       if (!root.opened || runGen !== root.eventsReadGen) return
-      root.applyEventsRaw(code === 0 ? text : "", code === 0)
+      root.applyEventsRaw(ok ? text : "", ok)
     }
     stdout: StdioCollector {
       id: eventsStdout
@@ -1377,10 +1385,33 @@ Panel {
         eventsProc.maybeFinish()
       }
     }
-    onExited: function(exitCode) {
+    onExited: function(exitCode, exitStatus) {
       eventsProc.exitCode = exitCode
+      eventsProc.exitStatus = exitStatus === undefined ? 0 : exitStatus
       eventsProc.exited = true
       eventsProc.maybeFinish()
+    }
+    // Quickshell reports FailedToStart via runningChanged(false) without
+    // emitting exited or streamFinished. Defer via Qt.callLater so any
+    // normal-exit signals queued in the same tick settle first; only a true
+    // start failure clears active and fails closed so later ticks can recover.
+    onRunningChanged: {
+      if (!running && active && !exited && !streamDone) {
+        const runGen = eventsProc.gen
+        Qt.callLater(function() {
+          if (!eventsProc.running && eventsProc.active && eventsProc.gen === runGen
+              && !eventsProc.exited && !eventsProc.streamDone) {
+            eventsProc.active = false
+            eventsProc.exited = false
+            eventsProc.streamDone = false
+            eventsProc.exitCode = -1
+            eventsProc.exitStatus = -1
+            if (root.opened && runGen === root.eventsReadGen) {
+              root.applyEventsRaw("", false)
+            }
+          }
+        })
+      }
     }
   }
   // The day files are read as the bar widget reads status.json (its "One

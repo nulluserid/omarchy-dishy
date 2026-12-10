@@ -526,20 +526,23 @@ func TestReadEvents(t *testing.T) {
 	if err := syscall.Mkfifo(evPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	var fifoCode int
-	var fifoOut string
+	type fifoResult struct {
+		data []byte
+		err  error
+	}
+	done := make(chan fifoResult, 1)
 	go func() {
-		fifoCode, fifoOut, _ = captureReadEvents(t, nil)
-		close(done)
+		data, err := readEvents(maxReadEventBytes)
+		done <- fifoResult{data: data, err: err}
 	}()
+	var got fifoResult
 	select {
-	case <-done:
+	case got = <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("read-events blocked on a FIFO at events.jsonl")
 	}
-	if fifoCode != 1 || fifoOut != "" {
-		t.Fatalf("fifo events.jsonl: code=%d out=%q, want 1 and empty", fifoCode, fifoOut)
+	if got.err == nil || len(got.data) != 0 {
+		t.Fatalf("fifo events.jsonl: data=%q err=%v, want error and empty data", got.data, got.err)
 	}
 	if err := os.Remove(evPath); err != nil {
 		t.Fatal(err)
@@ -617,5 +620,36 @@ func TestReadEvents(t *testing.T) {
 	}
 	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != line || errOut != "" {
 		t.Fatalf("default XDG_STATE_HOME read: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestRunRejectsUnexpectedArgs(t *testing.T) {
+	missingState := filepath.Join(t.TempDir(), "must-not-be-created")
+	t.Setenv("STARLINKD_STATE_DIR", missingState)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	errFile, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realErr := osStderr
+	osStderr = errFile
+	code := run([]string{"unknown-verb"})
+	osStderr = realErr
+	errPath := errFile.Name()
+	errFile.Close()
+
+	if code != 2 {
+		t.Fatalf("run(unknown-verb) = %d, want 2", code)
+	}
+	errB, err := os.ReadFile(errPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(errB), `unexpected argument "unknown-verb"`) {
+		t.Fatalf("stderr = %q, want unexpected argument message", string(errB))
+	}
+	if _, err := os.Lstat(missingState); !os.IsNotExist(err) {
+		t.Fatalf("run(unknown-verb) touched state dir: %v", err)
 	}
 }
