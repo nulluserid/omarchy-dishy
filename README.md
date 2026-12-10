@@ -229,8 +229,9 @@ The full contract is documented in
 [`backend/CONTRACT.md`](backend/CONTRACT.md).
 
 Dish controls and the poller CLI: `backend/bin/starlinkd stow|unstow|reboot`;
-the dashboard also drives cadence via `backend/bin/starlinkd panel open|close`
-and keeps the daemon alive with `panel alive`.
+the dashboard also drives cadence via `backend/bin/starlinkd panel open|close`,
+keeps the daemon alive with `panel alive`, and reads `events.jsonl`
+asynchronously via `read-events`.
 
 ## Demo kit
 

@@ -44,6 +44,7 @@ Panel {
   // switch in the bar widget rebinds histFile/dayFile with it.
   readonly property string stateDir: root.hostWidget ? root.hostWidget.stateDir
     : Model.stateDirFor(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"))
+  onStateDirChanged: root.cancelEventsRead()
   readonly property string binPath: decodeURIComponent(
     Qt.resolvedUrl("backend/bin/starlinkd").toString().replace(/^file:\/\//, ""))
 
@@ -135,6 +136,9 @@ Panel {
   // events.jsonl: daemon-recorded offline / left-network transitions over the
   // last 24 h, merged with hist.json's dish outages so router/dish reboots
   // appear alongside dish-reported events even after the dish ring resets.
+  // Read asynchronously out-of-process via `starlinkd read-events` (strictly
+  // read-only, O_NOFOLLOW|O_NONBLOCK, regular-file & 600 KB pre-read cap) so
+  // an oversized or non-regular path can never stall the shared shell thread.
   // Raw file text and recovery watermark are cached so unchanged 2 s ticks
   // skip reparsing unless an ongoing outage can be reconciled by newer ONLINE
   // evidence (ongoing outage durations are computed live from panelNowS);
@@ -144,41 +148,80 @@ Panel {
   property string eventsRawCache: ""
   property real eventsRecoveredCache: 0
   property bool eventsHasOngoing: false
+  property int eventsReadGen: 0
   property var recentOutages: []
   function refreshRecentOutages() {
     var next = Model.mergeOutages(
       root.h ? root.h.outages : [], root.eventOutages, root.panelNowS)
     if (!Model.sameOutages(root.recentOutages, next)) root.recentOutages = next
   }
-  function reloadEvents() {
+  function cancelEventsRead() {
+    root.eventsReadGen++
+    eventsProc.active = false
+    eventsProc.exited = false
+    eventsProc.streamDone = false
+    eventsProc.exitCode = -1
+    eventsProc.exitStatus = -1
+    if (eventsProc.running) eventsProc.running = false
+  }
+  function applyEventsRaw(raw, ok) {
+    if (!root.opened) return
     root.recordOnlineWatermark()
     var recTs = root.lastOnlineTs
-    try {
-      eventsFile.reload()
-      var raw = eventsFile.text()
-      if (raw === null || raw === undefined) raw = ""
-      if (raw !== root.eventsRawCache || (root.eventsHasOngoing && recTs > root.eventsRecoveredCache)) {
-        root.eventsRawCache = raw
-        root.eventsRecoveredCache = recTs
-        root.eventOutages = raw !== ""
-          ? Model.parseRecentEventOutages(raw, root.panelNowS, undefined, recTs)
-          : []
-        var ongoing = false
-        for (var i = 0; i < root.eventOutages.length; i++) {
-          if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
-            ongoing = true
-            break
-          }
-        }
-        root.eventsHasOngoing = ongoing
-      }
-    } catch (e) {
+    if (!ok) {
       root.eventsRawCache = ""
       root.eventsRecoveredCache = 0
       root.eventsHasOngoing = false
       root.eventOutages = []
+      root.refreshRecentOutages()
+      return
+    }
+    var text = raw === null || raw === undefined ? "" : String(raw)
+    if (text !== root.eventsRawCache || (root.eventsHasOngoing && recTs > root.eventsRecoveredCache)) {
+      root.eventsRawCache = text
+      root.eventsRecoveredCache = recTs
+      root.eventOutages = text !== ""
+        ? Model.parseRecentEventOutages(text, root.panelNowS, undefined, recTs)
+        : []
+      var ongoing = false
+      for (var i = 0; i < root.eventOutages.length; i++) {
+        if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
+          ongoing = true
+          break
+        }
+      }
+      root.eventsHasOngoing = ongoing
     }
     root.refreshRecentOutages()
+  }
+  function reloadEvents() {
+    root.recordOnlineWatermark()
+    // Reconcile any cached ongoing outage immediately on newer ONLINE evidence
+    // without waiting for the async read to finish.
+    if (root.eventsHasOngoing && root.lastOnlineTs > root.eventsRecoveredCache) {
+      root.applyEventsRaw(root.eventsRawCache, true)
+    }
+    if (!root.opened || eventsProc.running || eventsProc.active) return
+    if (root.stateDir === "") {
+      root.applyEventsRaw("", false)
+      return
+    }
+    eventsProc.gen = ++root.eventsReadGen
+    eventsProc.active = true
+    eventsProc.exited = false
+    eventsProc.streamDone = false
+    eventsProc.exitCode = -1
+    eventsProc.exitStatus = -1
+    eventsProc.command = [root.binPath, "read-events"]
+    eventsProc.running = true
+    if (!eventsProc.running && eventsProc.active && !eventsProc.exited) {
+      eventsProc.active = false
+      eventsProc.exited = false
+      eventsProc.streamDone = false
+      eventsProc.exitCode = -1
+      eventsProc.exitStatus = -1
+      root.applyEventsRaw("", false)
+    }
   }
 
   // day-YYYYMMDD.json: per-minute day aggregates, read only while open;
@@ -300,8 +343,12 @@ Panel {
     ctlLink.running = true
   }
 
-  onOpenedChanged: root.notifyPanel(root.opened ? "open" : "close")
+  onOpenedChanged: {
+    root.notifyPanel(root.opened ? "open" : "close")
+    if (!root.opened) root.cancelEventsRead()
+  }
   Component.onDestruction: {
+    root.cancelEventsRead()
     if (root.opened) root.notifyPanel("close")
   }
 
@@ -324,6 +371,7 @@ Panel {
     root.controller.show()
   }
   function close() {
+    root.cancelEventsRead()
     root.controller.hide()
     root.h = null
     root.map = null
@@ -1302,7 +1350,70 @@ Panel {
   // the first minute of the day has been written, yesterday's on a fresh
   // install — and Quickshell would log a load error on every such reload.
   FileView { id: histFile; path: root.stateDir + "/hist.json"; blockLoading: true; printErrors: false }
-  FileView { id: eventsFile; path: root.stateDir + "/events.jsonl"; preload: false; blockAllReads: true; printErrors: false }
+  // events.jsonl is read asynchronously out-of-process via `starlinkd read-events`
+  // so an oversized or non-regular path can never block the shared shell GUI
+  // thread. Wait for both onExited and StdioCollector.onStreamFinished because
+  // Quickshell can emit them in either order.
+  Process {
+    id: eventsProc
+    property int gen: 0
+    property bool active: false
+    property bool exited: false
+    property bool streamDone: false
+    property int exitCode: -1
+    property int exitStatus: -1
+    command: []
+    environment: ({ STARLINKD_STATE_DIR: root.stateDir })
+    function maybeFinish() {
+      if (!active || !exited || !streamDone) return
+      var runGen = gen
+      var ok = exitCode === 0 && exitStatus === 0
+      var text = eventsStdout.text
+      active = false
+      exited = false
+      streamDone = false
+      exitCode = -1
+      exitStatus = -1
+      if (!root.opened || runGen !== root.eventsReadGen) return
+      root.applyEventsRaw(ok ? text : "", ok)
+    }
+    stdout: StdioCollector {
+      id: eventsStdout
+      waitForEnd: true
+      onStreamFinished: {
+        eventsProc.streamDone = true
+        eventsProc.maybeFinish()
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      eventsProc.exitCode = exitCode
+      eventsProc.exitStatus = exitStatus === undefined ? 0 : exitStatus
+      eventsProc.exited = true
+      eventsProc.maybeFinish()
+    }
+    // Quickshell reports FailedToStart via runningChanged(false) without
+    // emitting exited or streamFinished. Defer via Qt.callLater so any
+    // normal-exit signals queued in the same tick settle first; only a true
+    // start failure clears active and fails closed so later ticks can recover.
+    onRunningChanged: {
+      if (!running && active && !exited && !streamDone) {
+        const runGen = eventsProc.gen
+        Qt.callLater(function() {
+          if (!eventsProc.running && eventsProc.active && eventsProc.gen === runGen
+              && !eventsProc.exited && !eventsProc.streamDone) {
+            eventsProc.active = false
+            eventsProc.exited = false
+            eventsProc.streamDone = false
+            eventsProc.exitCode = -1
+            eventsProc.exitStatus = -1
+            if (root.opened && runGen === root.eventsReadGen) {
+              root.applyEventsRaw("", false)
+            }
+          }
+        })
+      }
+    }
+  }
   // The day files are read as the bar widget reads status.json (its "One
   // status reader per source"): preload off and blockAllReads on, so a
   // reload()+text() pair is one synchronous read of the file as it is now,

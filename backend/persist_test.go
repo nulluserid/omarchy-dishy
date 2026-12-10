@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -389,5 +390,266 @@ func TestDailyRoundTrip(t *testing.T) {
 	d5.loadDaily()
 	if d5.daily.DownBytes != 0 {
 		t.Errorf("oversize daily loaded: %+v", d5.daily)
+	}
+}
+
+func captureReadEvents(t *testing.T, args []string) (int, string, string) {
+	t.Helper()
+	outFile, err := os.CreateTemp(t.TempDir(), "stdout-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errFile, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		outFile.Close()
+		t.Fatal(err)
+	}
+	realOut, realErr := osStdout, osStderr
+	osStdout, osStderr = outFile, errFile
+	code := runReadEvents(args)
+	osStdout, osStderr = realOut, realErr
+	outPath, errPath := outFile.Name(), errFile.Name()
+	outFile.Close()
+	errFile.Close()
+	outB, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errB, err := os.ReadFile(errPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, string(outB), string(errB)
+}
+
+func TestReadEvents(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	// Extra arguments: usage error, exit 2, empty stdout.
+	if code, out, errOut := captureReadEvents(t, []string{"extra"}); code != 2 || out != "" || !strings.Contains(errOut, "usage:") {
+		t.Fatalf("extra arg: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Relative STARLINKD_STATE_DIR is refused.
+	t.Setenv("STARLINKD_STATE_DIR", "relative/state")
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("relative STARLINKD_STATE_DIR: code=%d out=%q, want 1 and empty", code, out)
+	}
+
+	// Missing state dir: exit 0, empty stdout, and directory is NOT created.
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	t.Setenv("STARLINKD_STATE_DIR", missingDir)
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != "" || errOut != "" {
+		t.Fatalf("missing state dir: code=%d out=%q err=%q, want 0 and empty", code, out, errOut)
+	}
+	if _, err := os.Lstat(missingDir); !os.IsNotExist(err) {
+		t.Fatalf("read-events created missing state dir: %v", err)
+	}
+
+	// Existing dir with mode 0755, missing events.jsonl: exit 0, empty stdout, mode untouched.
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STARLINKD_STATE_DIR", dir)
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != "" || errOut != "" {
+		t.Fatalf("missing events.jsonl: code=%d out=%q err=%q, want 0 and empty", code, out, errOut)
+	}
+	assertMode(t, dir, 0o755)
+
+	// Normal read across multiple read chunks (>32 KiB) leaves both dir and file modes untouched.
+	evPath := filepath.Join(dir, "events.jsonl")
+	line := `{"ts":1760000000,"type":"outage_start","cause":"NO_SIGNAL"}` + "\n"
+	multi := strings.Repeat(line, 1200) // ~74 KiB, multiple 32 KiB reads
+	if err := os.WriteFile(evPath, []byte(multi), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(evPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != multi || errOut != "" {
+		t.Fatalf("normal multi-chunk read: code=%d len(out)=%d want=%d err=%q", code, len(out), len(multi), errOut)
+	}
+	assertMode(t, dir, 0o755)
+	assertMode(t, evPath, 0o644)
+
+	// Exact ceiling (600000 bytes) succeeds; ceiling + 1 fails closed with no stdout.
+	exact := strings.Repeat("a", maxReadEventBytes)
+	if err := os.WriteFile(evPath, []byte(exact), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || len(out) != maxReadEventBytes || errOut != "" {
+		t.Fatalf("exact cap read: code=%d len(out)=%d err=%q", code, len(out), errOut)
+	}
+	over := exact + "b"
+	if err := os.WriteFile(evPath, []byte(over), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("oversize read: code=%d len(out)=%d, want 1 and empty stdout", code, len(out))
+	}
+
+	// Symlink at events.jsonl fails closed with empty stdout and leaves target untouched.
+	decoy := filepath.Join(t.TempDir(), "decoy.jsonl")
+	if err := os.WriteFile(decoy, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(evPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, evPath); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("symlink events.jsonl: code=%d out=%q, want 1 and empty", code, out)
+	}
+	assertMode(t, decoy, 0o644)
+
+	// Directory at events.jsonl fails closed.
+	if err := os.Remove(evPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(evPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("directory events.jsonl: code=%d out=%q, want 1 and empty", code, out)
+	}
+
+	// Planted FIFO at events.jsonl fails closed immediately without blocking.
+	if err := os.Remove(evPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(evPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type fifoResult struct {
+		data []byte
+		err  error
+	}
+	done := make(chan fifoResult, 1)
+	go func() {
+		data, err := readEvents(maxReadEventBytes)
+		done <- fifoResult{data: data, err: err}
+	}()
+	var got fifoResult
+	select {
+	case got = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("read-events blocked on a FIFO at events.jsonl")
+	}
+	if got.err == nil || len(got.data) != 0 {
+		t.Fatalf("fifo events.jsonl: data=%q err=%v, want error and empty data", got.data, got.err)
+	}
+	if err := os.Remove(evPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evPath, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untrusted symlink at STARLINKD_STATE_DIR is refused.
+	badLink := filepath.Join(t.TempDir(), "evil-link")
+	if err := os.Symlink(dir, badLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STARLINKD_STATE_DIR", badLink)
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("untrusted state dir symlink: code=%d out=%q, want 1 and empty", code, out)
+	}
+
+	// Trusted $XDG_RUNTIME_DIR/starlinkd symlink inside a 0700 runtime dir succeeds.
+	rt := filepath.Join(t.TempDir(), "rt")
+	if err := os.Mkdir(rt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(rt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rtLink := filepath.Join(rt, stateLinkName)
+	if err := os.Symlink(dir, rtLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", rt)
+	t.Setenv("STARLINKD_STATE_DIR", rtLink)
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != line || errOut != "" {
+		t.Fatalf("trusted runtime link: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Group-writable XDG_RUNTIME_DIR is untrusted, so its starlinkd link is refused.
+	if err := os.Chmod(rt, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("group-writable runtime dir: code=%d out=%q, want 1 and empty", code, out)
+	}
+
+	// A runtime symlink pointing to another symlink is still refused by O_NOFOLLOW.
+	if err := os.Chmod(rt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(rtLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(badLink, rtLink); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := captureReadEvents(t, nil); code != 1 || out != "" {
+		t.Fatalf("chained runtime symlink: code=%d out=%q, want 1 and empty", code, out)
+	}
+
+	// Default XDG_STATE_HOME resolution (no STARLINKD_STATE_DIR) works read-only.
+	xdgBase := t.TempDir()
+	xdgState := filepath.Join(xdgBase, "starlinkd")
+	t.Setenv("STARLINKD_STATE_DIR", "")
+	t.Setenv("XDG_STATE_HOME", xdgBase)
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != "" || errOut != "" {
+		t.Fatalf("missing default XDG_STATE_HOME dir: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Lstat(xdgState); !os.IsNotExist(err) {
+		t.Fatalf("read-events created default XDG_STATE_HOME dir: %v", err)
+	}
+	if err := os.Mkdir(xdgState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdgState, "events.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := captureReadEvents(t, nil); code != 0 || out != line || errOut != "" {
+		t.Fatalf("default XDG_STATE_HOME read: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestRunRejectsUnexpectedArgs(t *testing.T) {
+	missingState := filepath.Join(t.TempDir(), "must-not-be-created")
+	t.Setenv("STARLINKD_STATE_DIR", missingState)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	errFile, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realErr := osStderr
+	osStderr = errFile
+	code := run([]string{"unknown-verb"})
+	osStderr = realErr
+	errPath := errFile.Name()
+	errFile.Close()
+
+	if code != 2 {
+		t.Fatalf("run(unknown-verb) = %d, want 2", code)
+	}
+	errB, err := os.ReadFile(errPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(errB), `unexpected argument "unknown-verb"`) {
+		t.Fatalf("stderr = %q, want unexpected argument message", string(errB))
+	}
+	if _, err := os.Lstat(missingState); !os.IsNotExist(err) {
+		t.Fatalf("run(unknown-verb) touched state dir: %v", err)
 	}
 }
