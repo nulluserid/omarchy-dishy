@@ -6,6 +6,7 @@
 //	starlinkd stow|unstow|reboot [-t host:port]
 //	starlinkd panel open|close|alive
 //	starlinkd set host <host[:port]>
+//	starlinkd read-events
 //
 // The dish target resolves as: -t flag > config.json > 192.168.100.1:9200.
 package main
@@ -22,7 +23,10 @@ import (
 	api "starlinkd/gen/spacex_api/device/device"
 )
 
-var osStderr = os.Stderr
+var (
+	osStdout = os.Stdout
+	osStderr = os.Stderr
+)
 
 // version is stamped at build time (-ldflags -X main.version=...).
 var version = "dev"
@@ -36,6 +40,8 @@ func main() {
 			os.Exit(runPanel(os.Args[2:]))
 		case "set":
 			os.Exit(runSetHost(os.Args[2:]))
+		case "read-events":
+			os.Exit(runReadEvents(os.Args[2:]))
 		}
 	}
 	os.Exit(run(os.Args[1:]))
