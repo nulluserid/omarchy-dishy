@@ -1,4 +1,4 @@
-# starlinkd ⇄ plugin contract (v6)
+# starlinkd ⇄ plugin contract (v7)
 
 Ground truth: live Starlink Mini, hw `mini1_panda_prod1`, fw `2026.09.08.mr86422`,
 API v43, gRPC `192.168.100.1:9200`, service `SpaceX.API.Device.Device/Handle`.
@@ -77,6 +77,24 @@ so nothing is to be added to it. daily.json is unchanged in format and
 behaviour — its `allTime` stays the completed-days ledger, taking today's
 bytes at the local-midnight roll, where the published all-time does not
 move — and every v5 bound stands as written.
+
+v7 (2026-12-10) amends v6: adds the `starlinkd read-events` subcommand so
+`Panel.qml` reads `events.jsonl` asynchronously out-of-process instead of
+blocking the shared shell GUI thread. `read-events` is strictly read-only
+(never creates or chmods directories or files): it opens the state directory
+with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` and verifies UID ownership
+— with one narrow exception for the daemon's published `$XDG_RUNTIME_DIR/starlinkd`
+symlink inside a UID-owned, non-group/other-writable `XDG_RUNTIME_DIR`, whose
+resolved absolute target is still opened `O_NOFOLLOW` — then opens
+`events.jsonl` via `openat` with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`,
+requiring `S_ISREG`, matching UID, and `<= 600000` bytes in a bounded read
+loop. Intentional behavior change: a symlink at `events.jsonl` now fails
+closed to `[]` instead of being followed. Compatibility: `Panel.qml` executes
+`backend/bin/starlinkd` from the same plugin checkout, so QML and binary ship
+together; an older panel over a v1.9.3+ binary works unchanged (`read-events`
+is additive), and v1.9.3+ rejects unknown positional verbs in `run()` with
+exit 2 (whereas pre-v1.9.3 binaries ignored unknown positional args in
+`flag.Parse`).
 
 The daemon writes these files, all atomic (tmp+rename), dir
 `~/.local/state/starlinkd/` by default (see "State directory"; v4: daily.json
@@ -389,9 +407,17 @@ fallback: a VPN or foreign network must not silently redirect dish traffic.
 socket"). `panel alive` is the widget's heartbeat: it waits for the reply and
 exits 0 only on the daemon's `ok`, so any nonzero exit means nobody is
 listening. It lives under `panel` rather than as a verb of its own because
-that is fail-safe on older binaries: an unknown top-level verb is ignored
-and starts a full daemon beside the real one, while `panel` (since v1.1)
-exits 2 with its usage line on any mode it does not know.
+that is fail-safe on older binaries: pre-v1.9.3 binaries ignored unknown
+top-level verbs in `flag.Parse` and started a full daemon beside the real
+one (v1.9.3+ rejects unexpected positional arguments with exit 2), while
+`panel` (since v1.1) exits 2 with its usage line on any mode it does not know.
+
+`starlinkd read-events` (v7) — strictly read-only, non-blocking, bounded
+reader for `events.jsonl` used by `Panel.qml`. Prints the raw file contents
+to stdout and exits 0 (empty stdout when the state dir or `events.jsonl` is
+absent); exits 2 on unexpected arguments and exits 1 with empty stdout on
+untrusted/non-regular/oversize paths (see "Security hardening — State
+directory").
 
 ## State directory
 
@@ -493,7 +519,7 @@ un-stoppable — and the timeout is a uniform 15 minutes.
   host; anything else exits 2 before anything dials or a state directory is
   created. The service unit never sets it; the demo harness is its only user.
 
-## Security hardening (2026-10-31, revised 2026-11-23 for v5)
+## Security hardening (2026-10-31, revised 2026-11-23 for v5, 2026-12-10 for v7)
 
 The rules the daemon enforces, by boundary.
 
@@ -561,9 +587,10 @@ followed; events.jsonl is opened O_NOFOLLOW and chmodded through that
 descriptor — a symlink there is refused, never followed; `starlinkd read-events`
 reads events.jsonl strictly read-only without creating or chmodding directories
 or files (opening the state dir `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`,
-with a narrow exception for a verified private `$XDG_RUNTIME_DIR/starlinkd`
-link, and `openat` on `events.jsonl` with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`,
-requiring `S_ISREG`, matching UID, and `<= 600000` bytes in a bounded read loop);
+with a narrow exception for a verified UID-owned, non-group/other-writable
+`$XDG_RUNTIME_DIR/starlinkd` link, and `openat` on `events.jsonl` with
+`O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, requiring `S_ISREG`, matching UID,
+and `<= 600000` bytes in a bounded read loop);
 the files the daemon loads are read capped — config.json 4 KiB, daily.json 16 KiB, day-*.json
 256 KiB — and a larger one is treated exactly like a corrupt one; the
 dishes/ root and a partition directory are 0700 when created, adopted or
