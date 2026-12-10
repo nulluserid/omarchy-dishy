@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -22,9 +23,14 @@ Panel {
   property var status: null
   readonly property var barIdentity: hostWidget || root
 
+  readonly property var popupColors: Commons.Color.popups
+  readonly property var styleFont: Style.font
+  readonly property var styleSpacing: Style.spacing
+  readonly property var barObj: root.bar
+
   readonly property color fg: root.barForeground
-  readonly property color panelBg: Commons.Color.popups.background.a > 0.05
-    ? Commons.Color.popups.background : Commons.Color.background
+  readonly property color panelBg: root.popupColors.background.a > 0.05
+    ? root.popupColors.background : Commons.Color.background
   readonly property bool lightSurface: Model.isLightRgb(panelBg.r, panelBg.g, panelBg.b)
   // Alpha-based dimming works symmetrically on dark and light themes (whereas
   // Qt.darker(fg, 1.4) makes dark text on light themes darker/stronger).
@@ -37,7 +43,7 @@ Panel {
   // The up-link series and its header value: the foreground at 55 %, beside
   // the accent-coloured downlink. It was amber, which is the attention colour.
   readonly property color upColor: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property string fontFamily: root.barObj ? root.barObj.fontFamily : root.styleFont.family
   // The daemon's state dir as the bar widget resolved it (it follows the
   // daemon: XDG_STATE_HOME, else ~/.local/state, then the runtime-dir symlink
   // once the daemon has published it). A binding, not a constant: a late
@@ -89,12 +95,12 @@ Panel {
     Model.allAlertLabels(s), Model.updateNotice(s),
     function(text) { return chipFont.advanceWidth(text) },
     header.width - (heroGlyph.width + Style.space(14) + heroTitle.implicitWidth) - Style.space(10),
-    Style.spacing.sm, Style.space(6))
+    root.styleSpacing.sm, Style.space(6))
 
   FontMetrics {
     id: chipFont
     font.family: root.fontFamily
-    font.pixelSize: Style.font.bodySmall
+    font.pixelSize: root.styleFont.bodySmall
   }
 
   // The controls' width: a button as the shell sizes it for the armed label,
@@ -103,7 +109,7 @@ Panel {
     id: confirmProbe
     visible: false
     text: "Confirm?"
-    fontSize: Style.font.bodySmall
+    fontSize: root.styleFont.bodySmall
     fontFamily: root.fontFamily
     bordered: true
   }
@@ -183,8 +189,8 @@ Panel {
       root.eventOutages = text !== ""
         ? Model.parseRecentEventOutages(text, root.panelNowS, undefined, recTs)
         : []
-      var ongoing = false
-      for (var i = 0; i < root.eventOutages.length; i++) {
+      let ongoing = false
+      for (let i = 0; i < root.eventOutages.length; i++) {
         if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
           ongoing = true
           break
@@ -460,7 +466,7 @@ Panel {
       anchors.fill: parent
       onMoveRequested: function(dx, dy) { if (dy !== 0) root.scrollBy(dy) }
       onCloseRequested: root.close()
-      onTabRequested: function(direction) { if (root.bar) root.bar.switchPanelFrom(root.barIdentity, direction) }
+      onTabRequested: function(direction) { if (root.barObj) root.barObj.switchPanelFrom(root.barIdentity, direction) }
       onTextKey: function(t) { if (t === "q" || t === "Q") root.close() }
 
       // Waiting for the daemon.
@@ -476,7 +482,7 @@ Panel {
           textFormat: Text.PlainText
           color: root.dim
           font.family: root.fontFamily
-          font.pixelSize: Style.font.subtitle
+          font.pixelSize: root.styleFont.subtitle
         }
 
         Text {
@@ -485,7 +491,7 @@ Panel {
           textFormat: Text.PlainText
           color: root.dim
           font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
+          font.pixelSize: root.styleFont.bodySmall
         }
       }
 
@@ -519,7 +525,7 @@ Panel {
               text: Model.GLYPH
               color: root.stateColor
               font.family: root.fontFamily
-              font.pixelSize: Style.font.display
+              font.pixelSize: root.styleFont.display
             }
 
             Column {
@@ -546,7 +552,7 @@ Panel {
                   width: Math.max(0, Math.min(implicitWidth, parent.width - alertRow.width - Style.space(10)))
                   color: root.fg
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
+                  font.pixelSize: root.styleFont.title
                   font.bold: true
                 }
 
@@ -556,14 +562,15 @@ Panel {
                   id: alertRow
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.spacing.sm
+                  spacing: root.styleSpacing.sm
 
                   Repeater {
                     model: root.alertChips
 
                     Rectangle {
+                      id: alertChip
                       required property string modelData
-                      width: chipFont.advanceWidth(modelData) + 2 * Style.space(6)
+                      width: chipFont.advanceWidth(alertChip.modelData) + 2 * Style.space(6)
                       implicitHeight: chipLabel.implicitHeight + Style.space(6)
                       radius: height / 2
                       color: Qt.rgba(root.warnColor.r, root.warnColor.g, root.warnColor.b, root.lightSurface ? 0.12 : 0.14)
@@ -578,14 +585,14 @@ Panel {
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                         textFormat: Text.PlainText
-                        text: modelData
+                        text: alertChip.modelData
                         // No elide: the chip is as wide as this label's
                         // measured advance, so one too long for the row is
                         // never shortened: it runs over the title, to the
                         // card's edge and no further.
                         color: root.warnColor
                         font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
+                        font.pixelSize: root.styleFont.bodySmall
                       }
                     }
                   }
@@ -595,11 +602,11 @@ Panel {
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: Model.headerSegments(root.hasData ? s : null).join(" · ").toUpperCase()
+                text: Model.headerSegments(root.hasData ? root.s : null).join(" · ").toUpperCase()
                 elide: Text.ElideRight
                 color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: root.styleFont.caption
                 font.bold: true
                 font.letterSpacing: 1.2
               }
@@ -607,15 +614,15 @@ Panel {
               Text {
                 id: heroIdentity
                 width: parent.width
-                text: root.hasData && s.dish
-                  ? String(s.dish.id || "").substring(0, 8) + " · " + (s.dish.hw || "—")
-                    + " · " + String(s.dish.sw || "—").split(".").slice(0, 3).join(".")
+                text: root.hasData && root.s.dish
+                  ? String(root.s.dish.id || "").substring(0, 8) + " · " + (root.s.dish.hw || "—")
+                    + " · " + String(root.s.dish.sw || "—").split(".").slice(0, 3).join(".")
                   : ""
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: root.styleFont.bodySmall
               }
             }
           }
@@ -655,18 +662,18 @@ Panel {
                   text: root.latencyGuideText
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: root.styleFont.caption
                 }
 
                 Text {
                   id: latValue
                   anchors.right: parent.right
                   anchors.baseline: latTitle.baseline
-                  text: Model.fmtMs(root.hasData && s.live ? s.live.latencyMs : null)
+                  text: Model.fmtMs(root.hasData && root.s.live ? root.s.live.latencyMs : null)
                   textFormat: Text.PlainText
                   color: root.fg
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
+                  font.pixelSize: root.styleFont.body
                   font.bold: true
                 }
               }
@@ -689,7 +696,7 @@ Panel {
                   anchors.margins: 1
                   anchors.bottomMargin: 0
                   mode: "envelope"
-                  bars: h ? Model.clockBucketStats(h.latencyMs, h.ts, h.intervalS, 8) : []
+                  bars: root.h ? Model.clockBucketStats(root.h.latencyMs, root.h.ts, root.h.intervalS, 8) : []
                   guides: root.latencyGuides
                   autoScale: true
                   maxValue: 50
@@ -735,7 +742,7 @@ Panel {
                   anchors.margins: 1
                   anchors.topMargin: 0
                   height: Style.space(6)
-                  cells: h ? Model.clockLatencyHeat(h.latencyMs, h.dropRate, root.recentOutages, h.ts, h.intervalS, 8, root.panelNowS) : []
+                  cells: root.h ? Model.clockLatencyHeat(root.h.latencyMs, root.h.dropRate, root.recentOutages, root.h.ts, root.h.intervalS, 8, root.panelNowS) : []
                   linkedRange: root.hoveredOutage
                 }
               }
@@ -748,15 +755,15 @@ Panel {
                   id: latFooterLeft
                   anchors.left: parent.left
                   width: Math.max(0, parent.width - latFooterRight.implicitWidth - Style.space(6))
-                  text: root.hasData && s.drop15m
-                    ? "drops " + Model.fmtPct(s.drop15m.ratio * 100, 2) + " · "
-                      + (s.drop15m.count15m || 0) + " events · " + Model.humanDur(s.drop15m.totalOutageS) + " out"
+                  text: root.hasData && root.s.drop15m
+                    ? "drops " + Model.fmtPct(root.s.drop15m.ratio * 100, 2) + " · "
+                      + (root.s.drop15m.count15m || 0) + " events · " + Model.humanDur(root.s.drop15m.totalOutageS) + " out"
                     : ""
                   textFormat: Text.PlainText
                   elide: Text.ElideRight
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: root.styleFont.caption
                 }
 
                 Text {
@@ -767,7 +774,7 @@ Panel {
                   textFormat: Text.PlainText
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: root.styleFont.caption
                 }
               }
             }
@@ -797,10 +804,10 @@ Panel {
                   anchors.right: parent.right
                   anchors.baseline: thrTitle.baseline
                   textFormat: Text.PlainText
-                  text: root.hasData && s.live ? "↑" + Model.fmtMbps(s.live.upMbps) : ""
+                  text: root.hasData && root.s.live ? "↑" + Model.fmtMbps(root.s.live.upMbps) : ""
                   color: root.upColor
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
+                  font.pixelSize: root.styleFont.body
                   font.bold: true
                 }
 
@@ -810,10 +817,10 @@ Panel {
                   anchors.rightMargin: Style.space(6)
                   anchors.baseline: thrTitle.baseline
                   textFormat: Text.PlainText
-                  text: root.hasData && s.live ? "↓" + Model.fmtMbps(s.live.downMbps) : ""
+                  text: root.hasData && root.s.live ? "↓" + Model.fmtMbps(root.s.live.downMbps) : ""
                   color: Commons.Color.accent
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
+                  font.pixelSize: root.styleFont.body
                   font.bold: true
                 }
               }
@@ -832,7 +839,7 @@ Panel {
                   anchors.fill: parent
                   anchors.margins: 1
                   mode: "envelope"
-                  bars: h ? Model.clockBucketStats(h.downMbps, h.ts, h.intervalS, 8) : []
+                  bars: root.h ? Model.clockBucketStats(root.h.downMbps, root.h.ts, root.h.intervalS, 8) : []
                   maxValue: Math.max(root.throughputMax, 100)
                   lineColor: Commons.Color.accent
                   lineW: 1.55
@@ -846,7 +853,7 @@ Panel {
                 Sparkline {
                   anchors.fill: parent
                   anchors.margins: 1
-                  values: h ? Model.bucketAvgs(Model.clockBucketStats(h.upMbps, h.ts, h.intervalS, 8)) : []
+                  values: root.h ? Model.bucketAvgs(Model.clockBucketStats(root.h.upMbps, root.h.ts, root.h.intervalS, 8)) : []
                   maxValue: Math.max(root.throughputMax, 100)
                   lineColor: root.upColor
                   lineW: 1.15
@@ -874,7 +881,7 @@ Panel {
                   elide: Text.ElideRight
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: root.styleFont.caption
                 }
 
                 Text {
@@ -885,7 +892,7 @@ Panel {
                   textFormat: Text.PlainText
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: root.styleFont.caption
                 }
               }
             }
@@ -926,9 +933,9 @@ Panel {
               title: "Power"
               // A reading above zero only: an unmetered dish is a dash, never
               // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
-              valueText: Model.fmtW(root.hasData && s.live && Model.num(s.live.powerW) > 0
-                ? s.live.powerW : null)
-              series: Model.decimate(h ? h.powerW : [], Math.max(1, width))
+              valueText: Model.fmtW(root.hasData && root.s.live && Model.num(root.s.live.powerW) > 0
+                ? root.s.live.powerW : null)
+              series: Model.decimate(root.h ? root.h.powerW : [], Math.max(1, width))
               autoScale: true
               maxValue: 60
               plotHeight: 50
@@ -963,19 +970,19 @@ Panel {
                 textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: root.styleFont.bodySmall
               }
             }
 
             TextMetrics {
               id: outCauseMetrics
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: root.styleFont.bodySmall
               text: {
                 var list = root.recentOutages.slice(0, 6)
                 var longest = ""
-                for (var i = 0; i < list.length; i++) {
-                  var lbl = String(list[i].label || "")
+                for (let i = 0; i < list.length; i++) {
+                  const lbl = String(list[i].label || "")
                   if (lbl.length > longest.length) longest = lbl
                 }
                 return longest
@@ -985,13 +992,13 @@ Panel {
             TextMetrics {
               id: outAgoMetrics
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: root.styleFont.bodySmall
               text: {
                 var list = root.recentOutages.slice(0, 6)
                 var ref = root.panelNowS
                 var longest = ""
-                for (var i = 0; i < list.length; i++) {
-                  var s = Model.agoText(list[i].start, ref)
+                for (let i = 0; i < list.length; i++) {
+                  const s = Model.agoText(list[i].start, ref)
                   if (s.length > longest.length) longest = s
                 }
                 return longest
@@ -1001,12 +1008,12 @@ Panel {
             TextMetrics {
               id: outDurMetrics
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: root.styleFont.bodySmall
               text: {
                 var list = root.recentOutages.slice(0, 6)
                 var longest = ""
-                for (var i = 0; i < list.length; i++) {
-                  var s = list[i].ongoing ? "ongoing" : Model.humanDur(list[i].durS)
+                for (let i = 0; i < list.length; i++) {
+                  const s = list[i].ongoing ? "ongoing" : Model.humanDur(list[i].durS)
                   if (s.length > longest.length) longest = s
                 }
                 return longest
@@ -1057,7 +1064,7 @@ Panel {
                   elide: Text.ElideRight
                   color: root.fg
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: root.styleFont.bodySmall
                 }
 
                 Text {
@@ -1071,7 +1078,7 @@ Panel {
                   textFormat: Text.PlainText
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: root.styleFont.bodySmall
                 }
 
                 Text {
@@ -1085,7 +1092,7 @@ Panel {
                   textFormat: Text.PlainText
                   color: root.fg
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: root.styleFont.bodySmall
                 }
 
                 MouseArea {
@@ -1147,10 +1154,10 @@ Panel {
                   spacing: 0
 
                   Repeater {
-                    model: root.hasData && s.obs ? [
-                      { label: "Obstructed", value: Model.fmtPct(s.obs.fraction * 100, 2) },
-                      { label: "Time obstructed", value: Model.humanDur(s.obs.timeObstructedS) },
-                      { label: "Valid for", value: Model.humanDur(s.obs.validS) },
+                    model: root.hasData && root.s.obs ? [
+                      { label: "Obstructed", value: Model.fmtPct(root.s.obs.fraction * 100, 2) },
+                      { label: "Time obstructed", value: Model.humanDur(root.s.obs.timeObstructedS) },
+                      { label: "Valid for", value: Model.humanDur(root.s.obs.validS) },
                       { label: "Field of view", value: "θ ≤ " + (root.map ? root.map.maxThetaDeg : 90) + "°" }
                     ] : []
 
@@ -1178,23 +1185,23 @@ Panel {
               Column {
                 width: parent.width
                 spacing: 0
-                visible: !!(root.hasData && s.geo)
+                visible: !!(root.hasData && root.s.geo)
 
                 KVRow {
                   small: true
                   label: "IP"
-                  value: root.hasData && s.geo ? String(s.geo.ip || "—") : ""
+                  value: root.hasData && root.s.geo ? String(root.s.geo.ip || "—") : ""
                 }
                 KVRow {
                   small: true
                   label: "Exit"
-                  value: root.hasData && s.geo ? (Model.geoPlace(s.geo) || "—") : ""
+                  value: root.hasData && root.s.geo ? (Model.geoPlace(root.s.geo) || "—") : ""
                 }
                 KVRow {
                   small: true
                   label: "Carrier"
-                  value: root.hasData && s.geo
-                    ? (s.geo.org ? String(s.geo.org) : "—") + (s.geo.asn ? " (" + s.geo.asn + ")" : "")
+                  value: root.hasData && root.s.geo
+                    ? (root.s.geo.org ? String(root.s.geo.org) : "—") + (root.s.geo.asn ? " (" + root.s.geo.asn + ")" : "")
                     : ""
                 }
 
@@ -1205,18 +1212,18 @@ Panel {
                   elide: Text.ElideRight
                   color: root.dim
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: root.styleFont.bodySmall
                 }
               }
 
               Text {
-                visible: !(root.hasData && s.geo)
+                visible: !(root.hasData && root.s.geo)
                 width: parent.width
                 text: "no egress data yet"
                 textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: root.styleFont.bodySmall
               }
             }
           }
@@ -1229,23 +1236,23 @@ Panel {
             UsageCell {
               width: (parent.width - 2 * parent.spacing) * 0.32
               label: "Today"
-              value: root.hasData && s.usage
-                ? "↓ " + Model.fmtGB(s.usage.downGB) + " ↑ " + Model.fmtGB(s.usage.upGB) : ""
+              value: root.hasData && root.s.usage
+                ? "↓ " + Model.fmtGB(root.s.usage.downGB) + " ↑ " + Model.fmtGB(root.s.usage.upGB) : ""
             }
 
             UsageCell {
               width: (parent.width - 2 * parent.spacing) * 0.32
               label: "All-time"
-              value: root.hasData && s.usage
-                ? "↓ " + Model.fmtGB(s.usage.allTimeDownGB) + " ↑ " + Model.fmtGB(s.usage.allTimeUpGB) : ""
+              value: root.hasData && root.s.usage
+                ? "↓ " + Model.fmtGB(root.s.usage.allTimeDownGB) + " ↑ " + Model.fmtGB(root.s.usage.allTimeUpGB) : ""
             }
 
             // 36 %: the widest cell, so "99.5% today / 100.0% session" fits.
             UsageCell {
               width: (parent.width - 2 * parent.spacing) * 0.36
               label: "Avail"
-              value: root.hasData && s.avail
-                ? Model.fmtPct(s.avail.todayPct, 1) + " today / " + Model.fmtPct(s.avail.sessionPct, 1) + " session" : ""
+              value: root.hasData && root.s.avail
+                ? Model.fmtPct(root.s.avail.todayPct, 1) + " today / " + Model.fmtPct(root.s.avail.sessionPct, 1) + " session" : ""
             }
           }
 
@@ -1279,7 +1286,7 @@ Panel {
                   // button moves nothing under the pointer.
                   width: confirmProbe.implicitWidth
                   text: armed ? "Confirm?" : modelData.title
-                  fontSize: Style.font.bodySmall
+                  fontSize: root.styleFont.bodySmall
                   fontFamily: root.fontFamily
                   bordered: true
                   // Stow and Reboot drop the link, so they are urgent at
@@ -1305,7 +1312,7 @@ Panel {
               elide: Text.ElideRight
               color: root.ctlBusy ? root.dim : (root.ctlFailed ? Commons.Color.urgent : root.okColor)
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: root.styleFont.bodySmall
             }
           }
         }
@@ -1363,7 +1370,9 @@ Panel {
     property int exitCode: -1
     property int exitStatus: -1
     command: []
+    // qmllint disable incompatible-type
     environment: ({ STARLINKD_STATE_DIR: root.stateDir })
+    // qmllint enable incompatible-type
     function maybeFinish() {
       if (!active || !exited || !streamDone) return
       var runGen = gen
@@ -1431,7 +1440,9 @@ Panel {
     // STARLINKD_STATE_DIR, as in the bar widget's hostSet: the controls read
     // config.json for their target, so the CLI is pointed at the directory
     // this panel reads.
+    // qmllint disable incompatible-type
     environment: ({ STARLINKD_STATE_DIR: root.stateDir })
+    // qmllint enable incompatible-type
     stdout: StdioCollector { onStreamFinished: root.ctlOutput = text.trim() }
     stderr: StdioCollector { onStreamFinished: root.ctlErrText = text.trim() }
     onExited: function(exitCode) {
@@ -1460,7 +1471,7 @@ Panel {
       text: cell.label
       color: root.dim
       font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      font.pixelSize: root.styleFont.bodySmall
     }
 
     Text {
@@ -1471,7 +1482,7 @@ Panel {
       width: Math.max(0, Math.min(implicitWidth, cell.width - cellLabel.width - cell.spacing))
       color: root.fg
       font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      font.pixelSize: root.styleFont.bodySmall
       font.bold: true
     }
   }
@@ -1485,7 +1496,7 @@ Panel {
     textFormat: Text.PlainText
     color: root.plotScaleColor
     font.family: root.fontFamily
-    font.pixelSize: Math.max(8, Style.font.caption - 1)
+    font.pixelSize: Math.max(8, root.styleFont.caption - 1)
     z: 2
   }
 
@@ -1540,7 +1551,7 @@ Panel {
         textFormat: Text.PlainText
         color: root.fg
         font.family: root.fontFamily
-        font.pixelSize: Style.font.body
+        font.pixelSize: root.styleFont.body
         font.bold: true
       }
     }
@@ -1627,7 +1638,7 @@ Panel {
         textFormat: Text.PlainText
         color: root.plotScaleColor
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: root.styleFont.caption
         z: 2
       }
     }
@@ -1643,7 +1654,7 @@ Panel {
         text: "now"
         textFormat: Text.PlainText
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: root.styleFont.caption
       }
 
       Repeater {
@@ -1660,7 +1671,7 @@ Panel {
           textFormat: Text.PlainText
           color: root.dim
           font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
+          font.pixelSize: root.styleFont.caption
         }
       }
     }
@@ -1685,7 +1696,7 @@ Panel {
       elide: Text.ElideRight
       color: root.dim
       font.family: root.fontFamily
-      font.pixelSize: kv.small ? Style.font.bodySmall : Style.font.body
+      font.pixelSize: kv.small ? root.styleFont.bodySmall : root.styleFont.body
       font.bold: kv.bold
     }
 
@@ -1696,7 +1707,7 @@ Panel {
       textFormat: Text.PlainText
       color: root.fg
       font.family: root.fontFamily
-      font.pixelSize: kv.small ? Style.font.bodySmall : Style.font.body
+      font.pixelSize: kv.small ? root.styleFont.bodySmall : root.styleFont.body
       font.bold: kv.bold
     }
   }
@@ -1722,8 +1733,8 @@ Panel {
       var list = flags || []
       var endTs = linkedEnd
       var first = -1, last = -1
-      for (var i = 0; i < list.length; i++) {
-        var e = list[i]
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i]
         if (e && typeof e === "object" && e.startTs !== null && e.endTs !== null
             && linkedRange.start < e.endTs && endTs > e.startTs) {
           if (first < 0) first = i
@@ -1781,9 +1792,9 @@ Panel {
       var drawW = Math.max(2, cellW - 0.5)
       var noDataFill = rgbaCss(trackColor, 0.24)
       var outageFill = rgbaCss(alertColor, 0.92)
-      for (var i = 0; i < n; i++) {
-        var entry = list[i]
-        var state = entry && typeof entry === "object" ? entry.state : entry
+      for (let i = 0; i < n; i++) {
+        const entry = list[i]
+        const state = entry && typeof entry === "object" ? entry.state : entry
         if (state === 2) {
           ctx.fillStyle = outageFill
           ctx.fillRect(i * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
@@ -1793,14 +1804,14 @@ Panel {
         }
       }
       if (linkedRange) {
-        var linkedEndTs = linkedEnd
+        const linkedEndTs = linkedEnd
         ctx.strokeStyle = rgbaCss(trackColor, 0.95)
         ctx.lineWidth = 1.5
-        for (var j = 0; j < n; j++) {
-          var le = list[j]
+        for (let j = 0; j < n; j++) {
+          const le = list[j]
           if (le && typeof le === "object" && le.startTs !== null && le.endTs !== null
               && linkedRange.start < le.endTs && linkedEndTs > le.startTs) {
-            var isNoData = le.state === 1 || (linkedRange.leftNetwork && le.state !== 2)
+            const isNoData = le.state === 1 || (linkedRange.leftNetwork && le.state !== 2)
             ctx.fillStyle = isNoData ? rgbaCss(trackColor, 0.48) : rgbaCss(alertColor, 1.0)
             ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
             ctx.strokeRect(j * cellW + 0.5, 0.5, Math.max(3, Math.ceil(cellW) - 1), Math.max(1, height - 1))
@@ -1857,8 +1868,8 @@ Panel {
       if (!linkedRange) return -1
       var list = cells || []
       var endTs = linkedEnd
-      for (var i = 0; i < list.length; i++) {
-        var c = list[i]
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i]
         if (c && c.startTs !== null && c.endTs !== null
             && linkedRange.start < c.endTs && endTs > c.startTs)
           return i
@@ -1911,10 +1922,10 @@ Panel {
       if (!n) return
       var cellW = width / n
       var drawW = Math.max(1.5, cellW - 0.5)
-      for (var i = 0; i < n; i++) {
-        var c = list[i]
+      for (let i = 0; i < n; i++) {
+        const c = list[i]
         if (!c) continue
-        var cx = i * cellW
+        const cx = i * cellW
         if (c.outage) {
           ctx.fillStyle = rgbaCss(alertColor, 0.95)
           ctx.fillRect(cx, 0, Math.max(drawW, Math.ceil(cellW)), height)
@@ -1923,21 +1934,21 @@ Panel {
           ctx.fillRect(cx, 0, drawW, height)
         } else if (c.z !== null && c.z !== undefined) {
           if (c.z > 2.0) {
-            var u = Math.min(1, (c.z - 2.0) / 2.0)
+            const u = Math.min(1, (c.z - 2.0) / 2.0)
             ctx.fillStyle = rgbaCss(alertColor, 0.38 + u * 0.34)
           } else {
-            var t = Math.max(0, Math.min(1, (c.z + 0.5) / 2.5))
+            const t = Math.max(0, Math.min(1, (c.z + 0.5) / 2.5))
             ctx.fillStyle = rgbaCss(normalColor, 0.10 + t * 0.34)
           }
           ctx.fillRect(cx, 0, drawW, height)
         }
       }
       if (linkedRange) {
-        var linkedEndTs = linkedEnd
+        const linkedEndTs = linkedEnd
         ctx.strokeStyle = rgbaCss(trackColor, 0.95)
         ctx.lineWidth = 1.5
-        for (var j = 0; j < n; j++) {
-          var lc = list[j]
+        for (let j = 0; j < n; j++) {
+          const lc = list[j]
           if (lc && lc.startTs !== null && lc.endTs !== null
               && linkedRange.start < lc.endTs && linkedEndTs > lc.startTs) {
             ctx.fillStyle = rgbaCss(alertColor, 1.0)

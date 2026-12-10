@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.nulluserid.dishy",
   "name": "Dishy",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "author": "nulluserid",
   "license": "MIT",
   "description": "Starlink dish status in the bar with a live dashboard popup",

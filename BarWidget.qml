@@ -66,8 +66,9 @@ BarWidget {
   }
 
   readonly property string level: Model.level(root.statusData)
-  readonly property color barBg: root.bar && root.bar.background.a > 0.05
-    ? root.bar.background : Commons.Color.background
+  readonly property var barObj: root.bar
+  readonly property color barBg: root.barObj && root.barObj.background.a > 0.05
+    ? root.barObj.background : Commons.Color.background
   // The panel maps the same levels the same way (Panel.qml stateColor).
   readonly property color stateColor: level === "good"
     ? Model.adaptiveStatusColor("ok", barBg.r, barBg.g, barBg.b, Commons.Color.accent.hslSaturation)
@@ -111,7 +112,7 @@ BarWidget {
     if (show === "down") return Model.fmtMbps(live.downMbps)
     if (show === "typical") {
       // Prefer a fresh value; fall back to the hold window.
-      var fresh = live.typicalDownMbps !== null && live.typicalDownMbps !== undefined
+      const fresh = live.typicalDownMbps !== null && live.typicalDownMbps !== undefined
       return fresh ? Model.fmtMbps(live.typicalDownMbps) : root.typicalText
     }
     if (show === "icon") return ""
@@ -219,7 +220,9 @@ BarWidget {
     id: hostSet
     property string target: ""
     command: []
+    // qmllint disable incompatible-type
     environment: ({ STARLINKD_STATE_DIR: root.stateDir })
+    // qmllint enable incompatible-type
     onExited: function(exitCode) {
       // Even on rejection, stop retrying the same value; the next edit retries.
       root.appliedHost = target
@@ -234,7 +237,7 @@ BarWidget {
   function seedAppliedHost() {
     try {
       configFile.reload()
-      var c = Model.parseBounded(configFile.text(), Model.MAX_CONFIG_CHARS)
+      const c = Model.parseBounded(configFile.text(), Model.MAX_CONFIG_CHARS)
       root.appliedHost = c && c.target ? String(c.target) : ""
     } catch (e) { }
   }
@@ -260,17 +263,18 @@ BarWidget {
     root.sendAlive(true)
   }
 
-  readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  readonly property var panelItem: panelLoader.item
+  readonly property bool opened: root.panelItem ? root.panelItem.opened === true : false
 
-  function open() { if (panelLoader.item) panelLoader.item.open() }
-  function close() { if (panelLoader.item) panelLoader.item.close() }
-  function togglePanel() { if (panelLoader.item) panelLoader.item.toggle() }
+  function open() { if (root.panelItem) root.panelItem.open() }
+  function close() { if (root.panelItem) root.panelItem.close() }
+  function togglePanel() { if (root.panelItem) root.panelItem.toggle() }
 
-  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
-  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
+  readonly property bool popoutSwitchClosing: root.panelItem ? root.panelItem.popoutSwitchClosing === true : false
+  function closeForPopoutSwitch() { if (root.panelItem) root.panelItem.closeForPopoutSwitch() }
 
   function injectPanel() {
-    var target = panelLoader.item
+    const target = root.panelItem
     if (!target) return
     if ("bar" in target) target.bar = root.bar
     if ("settings" in target) target.settings = root.settings
@@ -405,6 +409,6 @@ BarWidget {
     radius: height / 2
     color: root.stateColor
     border.width: 1
-    border.color: root.bar ? root.bar.background : Commons.Color.background
+    border.color: root.barObj ? root.barObj.background : Commons.Color.background
   }
 }
