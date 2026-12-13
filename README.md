@@ -13,14 +13,13 @@ omarchy plugin add https://github.com/nulluserid/omarchy-dishy.git --enable
 
 Then run `./install.sh` once from
 `~/.config/omarchy/plugins/io.github.nulluserid.dishy/` to install the `starlinkd`
-backend service. The bar widget shows live data within ~2 seconds.
+backend service.
 
-After a plugin update (`omarchy plugin update`), run `./install.sh`, then
-restart the shell. The installer restarts the daemon with the new binary and
-the shell caches QML until restart — and the daemon now exits after 15
-minutes without a heartbeat from the widget: until the shell restarts, the
-old widget sends none, so the daemon would stop and the widget show stale
-data.
+After `omarchy plugin update`, run `./install.sh` to restart the daemon with
+the new binary, then `omarchy-restart-shell` to reload the widget. An older
+widget can't show coverage or reset usage. With an older daemon, the new
+widget hides unverified figures and disables reset. [Usage starts fresh on
+the first upgrade to corrected accounting.](#usage-and-availability)
 
 ## What it shows
 
@@ -32,15 +31,11 @@ data.
   power-save stay green), a pending update reboot, and any disablement
   code. The tooltip leads with the state, up to three active alerts (the
   rest are counted) and the software-update state, then the numbers.
-- **Auto-hide off-network (1.1):** when the machine is not on a Starlink
-  network, the widget hides itself — the dish's exact gRPC target no longer
-  answers *as a Starlink dish*, and your traffic provably exits through
-  another carrier — while `starlinkd` keeps checking in the
-  background (10 s ticks). Back on Starlink, the widget reappears by itself;
-  no shell restart, no service restart. During connection drops, captive
-  portals, or missing evidence the widget keeps showing for 10 minutes
-  (grace) first. Turn it off with the widget's *Hide when not on Starlink*
-  setting.
+- **Auto-hide off-network:** if the dish stops answering and traffic exits
+  through another carrier, the widget hides. With neither signal, it stays
+  visible for up to 10 minutes after the last Starlink evidence. `starlinkd`
+  keeps checking in the background and the widget reappears on Starlink.
+  Turn this off with *Hide when not on Starlink*.
 - **Bar placement (1.4):** Dishy sits in any bar section and moves like any
   Omarchy widget — `omarchy bar move io.github.nulluserid.dishy --section
   center` (or `right` / `left`); the dashboard follows the button.
@@ -48,55 +43,85 @@ data.
   widget keeps `starlinkd` alive with a heartbeat; disable or remove the
   plugin and its daemon exits by itself within 15 minutes. The next shell
   start brings it back.
-- **Panel** (click the widget; dense single-view grid, no scrolling):
+- **Panel:** click the widget to open the dashboard. It fits the available
+  rows on open and keeps that height as data arrives. Scroll with the wheel
+  or keyboard to reach anything below the fold.
   - a Starlink header: the state glyph, a status line (state · uptime ·
     GPS satellites · ethernet link — a segment is left out when the dish
     reports no reading for it, as current firmware does for GPS), and the
     dish's short id with its hardware/software versions
-  - latency graph (15 min, 1 s resolution, p50/p95 as dashed guides with
-    their values in the header) beside throughput (down fill / up line,
-    each value in its series' colour) — drop strip and 15-min drop stats
-    under the latency plot
-  - Last 24h chart (the trailing 24 hours of per-minute typical active
-    throughput, stitched from the previous and the current day files in
-    `<state dir>/dishes/<dish-id>/day-YYYYMMDD.json`, so it does not blank
-    at local midnight; its average and peak in the header; 30-day rolling
-    history; the state dir is `$XDG_STATE_HOME/starlinkd`, else
-    `~/.local/state/starlinkd`) beside power draw — the power block is
-    left out on dishes that do not report power draw
-  - recent outages with cause and duration (dish-reported, latest three)
-  - obstruction view (sky-coverage map + stats) beside the egress lookup:
-    public IP + approximate exit city/region and carrier — one ifconfig.co
-    query every 5 minutes — 60 s only while classifying (no fresh answer
-    yet, or right after a route change) — off Starlink too; after a failed
-    lookup nothing is retried for 5 minutes; no API key. The IP check dials
-    IPv4 and accepts only an IPv4 answer, so the address and exit location
-    it shows are the IPv4 ones. A failed lookup keeps the last answer for 15
-    minutes at most; on an IPv6-only network there is then no egress line.
-  - one-line usage grid: today / all-time / availability
+  - 15-minute latency and throughput graphs from one-second samples. The
+    average latency guide and p95 use replies in the last **5 minutes**.
+    The footer shows 15-minute ping loss and counts only dish-reported
+    outages and seconds out.
+  - **Last 24h:** typical active download speed by minute, with average and
+    peak, beside power draw where the dish reports it. A blank chart can
+    mean missing data or too little active traffic to plot.
+  - up to six recent incidents for this dish in the last 24 hours, newest
+    first. **Unreachable** means this machine lost contact. Only the dish can
+    confirm a dish outage. Leaving a network or switching dishes is separate.
+  - obstruction view (sky-coverage map + stats) beside the public IPv4
+    address, approximate exit city/region and carrier from `ifconfig.co`
+  - Today, All-time with its start date, availability and **Clear prior days**
   - up to three alert chips in the header row ("+N more" for the rest)
     and the software-update state
   - Stow / Unstow / Reboot — each behind an explicit click-to-confirm
-- **Multiple dishes (1.3):** stats are per dish. Move the machine between
-  Starlinks (or change the dish address) and each dish keeps its own usage,
-  availability, and day history in `<state dir>/dishes/<dish-id>/` (the
-  state dir is resolved as under "How it works") — alternating between a
-  couple of dishes in a week never blends their numbers. A dish you have
-  not used before simply starts at zero. Housekeeping (1.5): a partition
-  with no connection for 30 days is deleted whole at the next startup or
-  day roll, and every partition rolls its day files through the same
-  30-day retention as the active one. Old ≤ v1.2 top-level
-  `daily.json`/`day-*.json` files are legacy (and may mix dishes); they
-  share the 30-day retention and are safe to delete.
-- **Notifications:** desktop notification when an outage starts and ends —
-  including an outage that ends because a *different* dish took over, which
-  announces "Starlink online (dish switched)" naming the new dish — when
-  a dish alert sets, and on sustained heavy obstruction. Notifications fire on
-  transitions; a dish that is already unreachable when the daemon starts stays
-  quiet on purpose — and (1.1) they never fire for a machine parked on another
-  network: off-network time is not counted as dish downtime. Rate-limited
-  (burst 5, then one per 10 s); a refused `notify-send` is reported once in
-  the journal at startup and disables notifications for that run.
+- **Notifications:** current dish outages, local loss of contact and recovery,
+  new dish alerts and sustained heavy obstruction. Starting up without a dish,
+  leaving the network and recovering old events don't trigger outage alerts.
+  Rate-limited (burst 5, then one per 10 s); a refused `notify-send` is
+  reported once in the journal at startup and disables notifications for that run.
+
+## Usage and availability
+
+**Today** estimates downloads and uploads for **all devices using this dish**
+on the machine's local calendar day. **All-time** includes Today plus completed
+days since the date shown. Dishy adds the bytes before rounding to decimal GB.
+These are local estimates, not this machine's traffic or Starlink billing totals.
+
+The tested dish API provides one-second rates, but no usable cumulative byte counter.
+Dishy counts each valid second once. It never multiplies the live speed by
+time between polls or adds up the chart averages. With the panel closed,
+usage normally updates once a minute.
+
+- **Coverage:** hover for measured, unknown and pending time. A measured
+  zero counts as covered. **Pending** means the next poll may still fill in
+  those seconds. The dish keeps only the latest 15 minutes. After 90 minutes
+  without new history, at least 75 minutes are already unknown. If a poll
+  confirms the dish stopped recording samples, the gap up to that poll is
+  unknown too. **Partial** means some time is unknown, even if more samples
+  could still arrive.
+  After sleep or shutdown, Dishy can recover new samples
+  if the same dish's history continues from its saved position. A 90-second
+  gap can fill completely. After five hours, even a full 15-minute history
+  leaves 4 hours 45 minutes unknown. If the dish recorded far fewer seconds
+  than you were away, a clock change or pause in sampling can make the dates
+  uncertain. Dishy leaves that gap unknown rather than adding yesterday's
+  traffic to Today.
+- **Switching dishes:** each dish keeps its own totals. First connection and
+  confirmed switches start counting from that point, even if the graph shows
+  earlier samples. Returning to a dish resumes its saved totals.
+- **Availability:** the share of observed time online today or this session
+  (since daemon start or a confirmed switch). On a verified Starlink route,
+  time between consecutive failed polls counts as unavailable. A single
+  miss, sleep and time away don't. Recovered traffic doesn't fill in
+  availability. Hover for observed time; a dash means no figure is available.
+
+**First upgrade:** older versions could count traffic twice, including part
+of today. On first loading each retained dish, Dishy archives the old partial
+day and completed days once under `uncorrected` in `daily.json` and starts
+both figures from zero. The old totals can't be reliably corrected.
+
+**To start All-time over**, click **Clear prior days**, then **Confirm?**
+within four seconds. All-time now equals Today and starts at local midnight
+for this dish. Today's usage and coverage, availability, charts and the
+upgrade archive stay intact. If the panel says “Reset unconfirmed,” check
+the refreshed All-time figure before trying again.
+
+**Retention:** Dishy keeps minute history for today and the previous 29 local dates.
+All-time can go back further. At startup and when chart history rolls to a
+new day, Dishy removes dish records inactive for over 30 days, including
+their archives. It keeps up to 64 dishes, evicting the least recently active first.
 
 ## Requirements
 
@@ -187,51 +212,54 @@ starlinkd (Go daemon, one static binary)          Dishy plugin (QML)
   writes atomic JSON  ──────────────────────▶      (FileView + JSON.parse)
 ```
 
-The poll adapts to how it is actually used (v2):
+Default polling intervals (a slow or failed request can delay fresh data):
 
 | Situation                        | Status writes | History ingest | hist.json | Obstruction map |
 |----------------------------------|--------------:|---------------:|----------:|----------------:|
 | Dashboard open                   | every 2 s     | every 2 s      | every 2 s | every 60 s      |
 | Dashboard closed                 | every 10 s    | every 60 s     | never     | never           |
-| First failure / route change     | 2 s for 30 s  | 2 s            | —         | —               |
+
+The daemon also requests dashboard data at startup. It can fetch history
+early after a gap, reconnection or confirmed switch. A first failure or
+route change can trigger a short status probe (every 2 s for 30 s).
 
 Opening the dashboard tells `starlinkd` to refresh immediately and poll fast
-(`starlinkd panel open` over a small Unix socket); closing it returns to idle
-at once. Off-network detection is evidence-based — the exact dish gRPC target
+(`starlinkd panel open` over a small Unix socket); closing it ends the fast
+polling lease. Off-network detection uses the exact dish gRPC target
 answering back *as a Starlink dish* (dish device info present; a cable modem
 squatting on that address does not count) and the egress carrier (`AS14593`
 via `ifconfig.co`; the dish LAN subnet is deliberately not a signal — router
 mode LANs use 192.168.5.x/10.0.0.x while all of them route the dish address)
 — with a 10-minute grace when there is no evidence at all
-(captive portal, dish outage). The egress lookup asks `ifconfig.co` every 5
-minutes — off Starlink too — and after a failed lookup nothing is retried
-for 5 minutes. The IP check dials IPv4 and accepts only an IPv4 answer, so
+(captive portal, dish outage).
+
+The egress lookup asks `ifconfig.co` every 5 minutes, off Starlink too,
+without an API key. It can refresh every minute during classification or
+while the panel is open. A failure delays retries for 5 minutes unless
+the default route changes. The lookup uses IPv4 only, so
 the address and exit location it shows are the IPv4 ones. A failed lookup
 keeps the last answer for 15 minutes at most; on an IPv6-only network there
-is then no egress line. A parked machine costs ~1 KB of status JSON every
-10 s and one `/proc/net/route` read per tick: no per-tick process spawns, no
-polling threads, no hist writes, no notification spam.
+is then no egress line.
 
 State lives in the daemon's state dir — `$XDG_STATE_HOME/starlinkd`, or
-`~/.local/state/starlinkd/` when that variable is unset: `status.json`
-(scalars + `link`/`geo`), `hist.json` (15-min time-ordered series +
-obstruction map, written only while the dashboard is open), `day-YYYYMMDD.json`
-(per-minute typical/ping/up/drop/power aggregates, 30-day rolling),
-`daily.json` (today + all-time usage/availability), `events.jsonl`
-(transition log). Since v1.3 the usage/day-history files live per dish under
-`dishes/<dish-id>/` (see above). The daemon publishes the directory it
-resolved as the symlink `$XDG_RUNTIME_DIR/starlinkd`; the widget and panel
-read through that link first and follow the fresher of it and the default
-path, so a service configured with a different state directory still feeds
-the UI. `STARLINKD_STATE_DIR` overrides the state directory for every caller
-(the widget passes it to its one-shot commands; the demo harness uses it).
+`~/.local/state/starlinkd/` when that variable is unset. The dashboard reads
+`status.json` (including up to 24 recent incidents) and matching `hist.json`
+(15-minute series and obstruction map). Each dish has
+its own `daily.json` (usage and availability), `outages.json` (recent
+incidents) and `day-YYYYMMDD.json` (minute charts) under `dishes/<dish.dir>/`.
+The daemon publishes its directory as the symlink `$XDG_RUNTIME_DIR/starlinkd`.
+The widget tries the other path when its current source (the link or the
+default path) goes missing or stale. `STARLINKD_STATE_DIR` overrides the
+daemon's state directory. The widget passes its selected path to one-shot
+commands through the same variable.
 The full contract is documented in
 [`backend/CONTRACT.md`](backend/CONTRACT.md).
 
-Dish controls and the poller CLI: `backend/bin/starlinkd stow|unstow|reboot`;
-the dashboard also drives cadence via `backend/bin/starlinkd panel open|close`,
-keeps the daemon alive with `panel alive`, and reads `events.jsonl`
-asynchronously via `read-events`.
+`backend/bin/starlinkd` accepts `stow`, `unstow` and `reboot`. The widget
+uses `panel open|close` for polling and `panel alive` for its heartbeat.
+`panel reset-usage GUARD` requires the current `usage.resetGuard` from
+`status.json` for the confirmed dish and day. `read-events` remains available
+for the machine-wide `events.jsonl` log; the dashboard uses the per-dish list.
 
 ## Demo kit
 

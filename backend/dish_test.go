@@ -78,7 +78,6 @@ func TestDishSwitchPartitionsKeepStats(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 
 	// Two ticks on dish A. The first adopts A and resets the usage epoch
 	// (its pre-adoption ring is not this machine's "today"); the second's
@@ -89,8 +88,8 @@ func TestDishSwitchPartitionsKeepStats(t *testing.T) {
 	d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
 	partA := filepath.Join(dir, "dishes", "ut-aaa")
 	dfa := readJSON(t, partA, "daily.json")
-	if dfa["totalS"].(float64) != 4 || dfa["downBytes"].(float64) != 2000 {
-		t.Fatalf("dish A daily = %v, want totalS 4 and the 2-sample delta's 2000 bytes", dfa)
+	if dfa["totalS"].(float64) != 2 || dfa["downBytes"].(float64) != 2000 {
+		t.Fatalf("dish A daily = %v, want totalS 2 and the 2-sample delta's 2000 bytes", dfa)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "daily.json")); !os.IsNotExist(err) {
 		t.Fatal("good ticks wrote daily.json outside the dish partition")
@@ -104,21 +103,21 @@ func TestDishSwitchPartitionsKeepStats(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "dishes", "ut-bbb")); !os.IsNotExist(err) {
 		t.Fatal("pending sighting created the partition early")
 	}
-	if dfa["totalS"].(float64) != 4 {
+	if dfa = readJSON(t, partA, "daily.json"); dfa["totalS"].(float64) != 2 {
 		t.Fatalf("pending tick booked into dish A: %v", dfa)
 	}
 	d.goodTick(t0.Add(6*time.Second), c.status, false, true, 2*time.Second)
 	partB := filepath.Join(dir, "dishes", "ut-bbb")
 	dfb := readJSON(t, partB, "daily.json")
-	if dfb["totalS"].(float64) != 2 {
-		t.Fatalf("dish B totalS = %v, want 2 (fresh session)", dfb)
+	if dfb["totalS"].(float64) != 0 {
+		t.Fatalf("dish B totalS = %v, want 0 (fresh session)", dfb)
 	}
 	if dfb["downBytes"].(float64) != 0 {
 		t.Fatalf("dish B downBytes = %v, want 0 (pre-switch ring not backfilled)", dfb)
 	}
 	// Dish A's counters are untouched on disk.
 	dfa2 := readJSON(t, partA, "daily.json")
-	if dfa2["totalS"].(float64) != 4 {
+	if dfa2["totalS"].(float64) != 2 {
 		t.Fatalf("dish A daily mutated by the switch: %v", dfa2)
 	}
 	// A switch creates the partition with 0700, like the dishes/ root above it.
@@ -146,23 +145,45 @@ func TestDishSwitchPartitionsKeepStats(t *testing.T) {
 	c.history = mkHist(18, []float32{20}, []float32{0})
 	d.goodTick(t0.Add(12*time.Second), c.status, false, true, 2*time.Second)
 	dfa3 := readJSON(t, partA, "daily.json")
-	if dfa3["totalS"].(float64) != 8 || dfa3["downBytes"].(float64) != 4000 {
-		t.Fatalf("dish A daily after return = %v, want totalS 8 (4 kept + 4 new) and 4000 bytes (2000 kept + 2000 new)", dfa3)
+	if dfa3["totalS"].(float64) != 4 || dfa3["downBytes"].(float64) != 4000 {
+		t.Fatalf("dish A daily after return = %v, want totalS 4 (2 kept + 2 new) and 4000 bytes (2000 kept + 2000 new)", dfa3)
 	}
-	if d.sessionS != 4 {
-		t.Fatalf("sessionS = %d, want 4 (session is per dish, resets on switch)", d.sessionS)
+	if d.sessionS != 2 {
+		t.Fatalf("sessionS = %v, want 2 (session is per dish, resets on switch)", d.sessionS)
 	}
 	if d.dishID != "ut-aaa" {
 		t.Fatalf("dishID = %q", d.dishID)
 	}
 }
 
+func TestDishSwitchResetsHistory(t *testing.T) {
+	c := mkStub()
+	c.status.DeviceInfo.Bootcount = 7
+	d := testLedger(t.TempDir(), c)
+	usageTick(d, usageNoon, 1000, true)
+	d.baselineAt = usageNoon
+	if !d.switchDish(usageNoon.Add(time.Second), "ut-other", "") {
+		t.Fatal("switch failed")
+	}
+	if d.sampled || d.hasHist || d.haveUptime || d.prevCur != 0 || d.lastUptime != 0 ||
+		d.lastHistBoot != 0 || d.lastNewest != 0 || d.lastPowerW != 0 ||
+		!d.baselineAt.IsZero() || !d.lastSampleWall.IsZero() || !d.lastHist.IsZero() {
+		t.Fatal("previous dish's history state survived the switch")
+	}
+	for _, series := range d.arrays {
+		for _, v := range series {
+			if v != nil {
+				t.Fatal("previous dish's samples survived the switch")
+			}
+		}
+	}
+}
+
 func TestDishSwitchResetsWatchState(t *testing.T) {
 	dir := t.TempDir()
 	sent := 0
-	var summary, body string
 	realSend := notifySend
-	notifySend = func(s, b string) error { sent++; summary, body = s, b; return nil }
+	notifySend = func(s, b string) error { sent++; return nil }
 	defer func() { notifySend = realSend }()
 
 	c := mkStub()
@@ -174,7 +195,6 @@ func TestDishSwitchResetsWatchState(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 	// State left over from watching a previous dish.
 	d.warm = true
 	d.prevAlerts = map[string]bool{"old_alert": true}
@@ -202,13 +222,8 @@ func TestDishSwitchResetsWatchState(t *testing.T) {
 	if d.prevAlerts["motors_stuck"] != true || len(d.prevAlerts) != 1 {
 		t.Errorf("prevAlerts = %v, want silently re-primed to the new dish's alerts", d.prevAlerts)
 	}
-	// The old dish never came back, but its outage-start note was heard:
-	// recovery via switch announces itself by name instead of silence.
-	if sent != 1 || summary != "Starlink online (dish switched)" {
-		t.Errorf("switch notifications = %d (%q), want exactly the switch recovery note", sent, summary)
-	}
-	if want := "down 1m 35s — now on mini1_panda_prod1"; body != want {
-		t.Errorf("switch notification body = %q, want %q", body, want)
+	if sent != 0 {
+		t.Errorf("switch notifications = %d, a switch isn't recovery", sent)
 	}
 	ev := readFile(t, filepath.Join(dir, "events.jsonl"))
 	if !strings.Contains(ev, `"cause":"OFFLINE (dish switched)"`) {
@@ -231,8 +246,8 @@ func TestDishSwitchResetsWatchState(t *testing.T) {
 	if d.dishID != "ut-ccc" {
 		t.Fatalf("dishID = %q after debounced answers, want ut-ccc", d.dishID)
 	}
-	if sent != 1 {
-		t.Errorf("healthy switch sent %d notifications, want still 1", sent)
+	if sent != 0 {
+		t.Errorf("healthy switch sent %d notifications, want 0", sent)
 	}
 
 	// The map that replaces the last one has to be acceptable itself: a
@@ -281,7 +296,6 @@ func TestDishSwitchNoByteBackfill(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 	d.goodTick(t0, c.status, false, true, 2*time.Second) // adopt dish A
 
 	// Dish B has a full ring of throughput from before the switch: none of
@@ -443,8 +457,10 @@ func TestTidySweepSelfHealsActivePartition(t *testing.T) {
 	if err := os.MkdirAll(d.dishDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	d.daily = dailyFile{DownBytes: 5, LastSeen: old.Unix()}
-	d.writeStat("daily.json", d.daily)
+	d.daily = dailyFile{Version: dailyVersion, DownBytes: 5, LastSeen: old.Unix()}
+	if err := d.saveDaily(d.daily, false); err != nil {
+		t.Fatal(err)
+	}
 	os.Chtimes(filepath.Join(d.dishDir, "daily.json"), old, old)
 
 	d.tidyDishes(t0)
@@ -455,7 +471,9 @@ func TestTidySweepSelfHealsActivePartition(t *testing.T) {
 	// The dish reconnects: the next good tick stamps and writes — the
 	// partition must come back (no ENOENT silently dropping writes).
 	d.daily.LastSeen = t0.Unix()
-	d.writeStat("daily.json", d.daily)
+	if err := d.saveDaily(d.daily, false); err != nil {
+		t.Fatal(err)
+	}
 	got := readJSON(t, d.dishDir, "daily.json")
 	if got["lastSeen"].(float64) != float64(t0.Unix()) || got["downBytes"].(float64) != 5 {
 		t.Fatalf("resurrected daily.json = %v", got)
@@ -476,7 +494,7 @@ func TestAdoptLastDish(t *testing.T) {
 	d := newDaemon(config{dir: dir}, nil)
 	d.dishID = "ut-bbb"
 	d.dishDir = partB
-	d.daily = dailyFile{DownBytes: 4242}
+	d.daily = dailyFile{Version: dailyVersion, Date: t0.Format(time.DateOnly), Since: t0.Unix(), Cutoff: t0.Unix(), DownBytes: 4242}
 	b, err := marshalCompact(d.daily)
 	if err != nil {
 		t.Fatal(err)
@@ -493,7 +511,6 @@ func TestAdoptLastDish(t *testing.T) {
 	// Adopting tightens the dishes/ root and the partition to 0700, once.
 	assertMode(t, filepath.Join(dir, "dishes"), 0o700)
 	assertMode(t, partB, 0o700)
-	d2.loadDaily()
 	if d2.daily.DownBytes != 4242 {
 		t.Fatalf("adopted daily = %+v, want the partition's counters", d2.daily)
 	}

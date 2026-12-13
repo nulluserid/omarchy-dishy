@@ -38,7 +38,7 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
           cd backend
           go mod download
-      - name: Verify source and committed executable
+      - name: Verify source, math regressions and committed executable
         run: bash backend/verify-release.sh
       - name: Ensure the gate did not rewrite tracked inputs
         run: git diff --exit-code

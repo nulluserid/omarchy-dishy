@@ -23,6 +23,8 @@ const (
 	bootcount  = 360
 	apiVersion = 43
 	ringSize   = 900 // history samples, 1 s apart (CONTRACT.md)
+	// GPS epoch in Unix seconds, less the GPS–UTC offset for the demo era.
+	gpsToUnix = 315964800 - 18
 )
 
 // Salts keep the hash streams independent.
@@ -118,6 +120,7 @@ var scenarios = map[string]*scenario{
 		outages: []outageDef{
 			{dish.DishOutage_BOOTING, 21*time.Hour + 6*time.Minute, 112 * time.Second},
 			{dish.DishOutage_NO_SCHEDULE, 3*time.Hour + 40*time.Second, 38 * time.Second},
+			{dish.DishOutage_OBSTRUCTED, 4*time.Minute + 20*time.Second, 7 * time.Second},
 		},
 	},
 	// trouble: a knocked mast, searching, with an update waiting.
@@ -152,8 +155,7 @@ func newFakeDish(name string, now time.Time) (*fakeDish, error) {
 	if sc == nil {
 		return nil, fmt.Errorf("unknown scenario %q (clean, busy, trouble)", name)
 	}
-	// The anchor is rounded to the minute so the seed step and the server
-	// started after it place the same outages.
+	// The runner shares the same anchor between the seed and the server.
 	d := &fakeDish{sc: sc, anchor: now.Truncate(time.Minute), sky: newObstructionMap()}
 	d.bootAt = d.anchor.Add(-30 * 24 * time.Hour)
 	for _, o := range sc.outages {
@@ -208,10 +210,9 @@ func (d *fakeDish) spike(sec int64) (float64, bool) {
 	return 0, false
 }
 
-// sample is one second of history at wall-clock second sec. idle is the quiet
-// background traffic of an unused connection; otherwise the scenario's usage
-// flows. A dropped ping carries no latency, like the real ring.
-func (d *fakeDish) sample(sec int64, idle bool) sample {
+// sample is shared by status, history and the seed. Keep the demo active
+// from the first ring onward; earlier minutes follow the household schedule.
+func (d *fakeDish) sample(sec int64) sample {
 	sc := d.sc
 	if d.searching(sec) {
 		// A dish hunting for satellites draws more than one online.
@@ -219,7 +220,7 @@ func (d *fakeDish) sample(sec int64, idle bool) sample {
 	}
 	burst := math.Max(0, noise(sec, 41, saltBurst)-burstFloor) / (1 - burstFloor)
 	s := sample{powerW: float32(inBand(sc.power, 0.8*noise(sec, 330, saltPower)+0.2*burst))}
-	if idle {
+	if sec < d.anchor.Unix()-ringSize && !active(time.Unix(sec, 0).In(d.anchor.Location())) {
 		s.downBps = float32(inBand(band{5e4, 9e5}, noise(sec, 90, saltDown)))
 		s.upBps = float32(inBand(band{2e4, 2.5e5}, noise(sec, 90, saltUp)))
 		s.powerW = float32(inBand(band{sc.power.lo, sc.power.lo + 0.3*(sc.power.hi-sc.power.lo)},
@@ -243,39 +244,21 @@ func (d *fakeDish) sample(sec int64, idle bool) sample {
 	return s
 }
 
-// live is the status readout at now: the newest sample, approached from the
-// one before it, so the numbers move between ticks instead of stepping.
-func (d *fakeDish) live(now time.Time) sample {
-	sec := now.Unix()
-	cur, prev := d.sample(sec, false), d.sample(sec-1, false)
-	if d.searching(sec) {
-		return sample{drop: 1, powerW: cur.powerW}
-	}
-	if cur.drop >= 1 {
-		cur = prev // a dropped second reports the last answered ping
-	}
-	if prev.drop >= 1 {
-		prev = cur
-	}
-	if cur.drop >= 1 {
-		mid := float32((d.sc.lat.lo + d.sc.lat.hi) / 2)
-		cur.latMs, prev.latMs = mid, mid
-	}
-	f := float32(now.Nanosecond()) / 1e9
-	return sample{
-		latMs:   prev.latMs + f*(cur.latMs-prev.latMs),
-		downBps: prev.downBps + f*(cur.downBps-prev.downBps),
-		upBps:   prev.upBps + f*(cur.upBps-prev.upBps),
-		powerW:  prev.powerW + f*(cur.powerW-prev.powerW),
-	}
+// The first sample is stamped one second after boot. Current counts
+// completed seconds, so the newest sample has sequence current-1.
+func (d *fakeDish) current(now time.Time) uint64 {
+	return uint64(max(0, now.Unix()-d.bootAt.Unix()))
 }
 
 // status is the GetStatus answer: what starlinkd reads for identity, state
 // and the live numbers, plus a few fields a real dish always carries.
 func (d *fakeDish) status(now time.Time) *dish.DishGetStatusResponse {
-	sc, cur := d.sc, d.live(now)
-	uptime := now.Sub(d.bootAt).Seconds()
-	validS := math.Max(0, uptime-1800) // the sky map needs half an hour to count
+	sc, uptime := d.sc, d.current(now)
+	var cur sample
+	if uptime > 0 {
+		cur = d.sample(now.Unix())
+	}
+	validS := math.Max(0, float64(uptime)-1800) // the sky map needs half an hour to count
 	reboot := sc.update == dish.SoftwareUpdateState_REBOOT_REQUIRED
 	var progress float32 // 0 .. 1; 1 once the download finished
 	if reboot {
@@ -286,7 +269,7 @@ func (d *fakeDish) status(now time.Time) *dish.DishGetStatusResponse {
 			Id: dishID, HardwareVersion: dishHW, SoftwareVersion: dishSW,
 			CountryCode: "US", UtcOffsetS: -5 * 3600, Bootcount: bootcount,
 		},
-		DeviceState: &common.DeviceState{UptimeS: uint64(uptime)},
+		DeviceState: &common.DeviceState{UptimeS: uptime},
 		Alerts:      sc.alerts,
 		GpsStats: &dish.DishGpsStats{
 			GpsValid:                  true,
@@ -320,28 +303,30 @@ func (d *fakeDish) status(now time.Time) *dish.DishGetStatusResponse {
 	}
 }
 
-// history is the GetHistory answer: the full 900-sample ring ending now. The
-// ring is slot-indexed like the real dish's, so sample sec lives in slot
-// sec mod 900 and the cursor is the newest sample's slot.
+// history is the GetHistory answer. Only array indices wrap; leave unwritten
+// slots empty until the first 900 seconds of this boot have elapsed.
 func (d *fakeDish) history(now time.Time) *dish.DishGetHistoryResponse {
 	h := &dish.DishGetHistoryResponse{
-		Current:               uint64(now.Unix()) % ringSize,
+		Current:               d.current(now),
 		PopPingDropRate:       make([]float32, ringSize),
 		PopPingLatencyMs:      make([]float32, ringSize),
 		DownlinkThroughputBps: make([]float32, ringSize),
 		UplinkThroughputBps:   make([]float32, ringSize),
 		PowerIn:               make([]float32, ringSize),
 	}
-	for sec := now.Unix() - ringSize + 1; sec <= now.Unix(); sec++ {
-		s := d.sample(sec, false)
-		i := sec % ringSize
+	for age := range min(h.Current, ringSize) {
+		s := d.sample(now.Unix() - int64(age))
+		i := (h.Current - 1 - age) % ringSize
 		h.PopPingDropRate[i], h.PopPingLatencyMs[i] = s.drop, s.latMs
 		h.DownlinkThroughputBps[i], h.UplinkThroughputBps[i], h.PowerIn[i] = s.downBps, s.upBps, s.powerW
 	}
 	for _, o := range d.sc.outages {
 		start := d.anchor.Add(-o.ago)
+		if start.After(now) {
+			continue
+		}
 		h.Outages = append(h.Outages, &dish.DishOutage{
-			Cause: o.cause, StartTimestampNs: start.UnixNano(), DurationNs: uint64(o.dur), DidSwitch: true,
+			Cause: o.cause, StartTimestampNs: start.UnixNano() - gpsToUnix*1e9, DurationNs: uint64(o.dur), DidSwitch: true,
 		})
 	}
 	return h

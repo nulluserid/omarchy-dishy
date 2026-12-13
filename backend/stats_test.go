@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	devicecommon "starlinkd/gen/spacex_api/device/common"
 	dish "starlinkd/gen/spacex_api/device/dish"
@@ -32,18 +33,16 @@ func TestLatStats(t *testing.T) {
 	f := func(v float64) *float64 { return &v }
 	// 4 samples, one dropped (nil): stats must ignore nils.
 	series := []*float64{f(10), nil, f(20), f(30)}
-	p50, p95, mean := latStats(series, 300)
-	if p50 != 20 || p95 != 30 || mean != 20 {
-		t.Errorf("latStats = %v, %v, %v; want 20, 30, 20", p50, p95, mean)
+	if got := latStats(series, 3, 300); got != (lat5mStats{Samples: 3, P50: 20, P95: 30, Mean: 20}) {
+		t.Errorf("latStats = %+v; want 3 samples, 20, 30, 20", got)
 	}
-	// Tail limit: only the newest 3 non-nil samples count.
-	series2 := []*float64{f(100), f(100), f(1), f(2), f(3)}
-	p50, _, mean = latStats(series2, 3)
-	if p50 != 2 || mean != 2 {
-		t.Errorf("tail latStats p50=%v mean=%v; want 2, 2", p50, mean)
+	// Last three slots, not last three replies: 20, 30, nil.
+	series2 := []*float64{f(30), nil, f(100), f(100), f(20)}
+	if got := latStats(series2, 1, 3); got.Samples != 2 || got.P50 != 20 || got.Mean != 25 {
+		t.Errorf("tail latStats = %+v; want 2 samples, p50=20 mean=25", got)
 	}
-	if p50, p95, mean := latStats([]*float64{nil, nil}, 300); p50 != 0 || p95 != 0 || mean != 0 {
-		t.Errorf("all-dropped latStats = %v %v %v; want zeros", p50, p95, mean)
+	if got := latStats([]*float64{nil, nil}, 1, 300); got.Samples != 0 {
+		t.Errorf("all-dropped latStats = %+v; want no samples", got)
 	}
 }
 
@@ -51,11 +50,11 @@ func TestDropMean(t *testing.T) {
 	f := func(v float64) *float64 { return &v }
 	series := []*float64{f(0), f(0.05), f(1), f(0)}
 	// mean over all = 1.05/4 = 0.2625 -> 0.2625 (4 decimals)
-	if got := dropMean(series, 4); got != 0.2625 {
+	if got, n := dropMean(series, 3, 4); got != 0.2625 || n != 4 {
 		t.Errorf("dropMean = %v, want 0.2625", got)
 	}
-	if got := dropMean([]*float64{nil}, 900); got != 0 {
-		t.Errorf("dropMean of nils = %v, want 0", got)
+	if _, n := dropMean([]*float64{nil}, 0, 900); n != 0 {
+		t.Errorf("dropMean of nils = %d samples, want 0", n)
 	}
 }
 
@@ -206,23 +205,25 @@ func TestHumanizeCause(t *testing.T) {
 }
 
 func TestOutagesInWindow(t *testing.T) {
-	now := int64(1760000000)
-	outs := []outage{
-		{Cause: "BOOTING", Start: now - 10, DurS: 60},
-		{Cause: "OBSTRUCTED", Start: now - 900, DurS: 30}, // exactly at edge: inside
-		{Cause: "BOOTING", Start: now - 2000, DurS: 500},  // outside
+	interval := func(start, end int) incident {
+		return incident{StartNS: t0.Add(time.Duration(start) * time.Second).UnixNano(),
+			EndNS: t0.Add(time.Duration(end) * time.Second).UnixNano()}
 	}
-	total, count := outagesInWindow(outs, now, 900)
-	if total != 90 || count != 2 {
-		t.Errorf("outagesInWindow = %d, %d; want 90, 2", total, count)
+	outs := []incident{
+		interval(-2000, -900), interval(-920, -895), interval(-900, -870),
+		interval(-10, 50), interval(1, 30),
+	}
+	total, count := outagesInWindow(outs, t0, 15*time.Minute)
+	if total != 40 || count != 3 {
+		t.Errorf("outagesInWindow = %d, %d; want 40, 3", total, count)
 	}
 }
 
 func TestPct(t *testing.T) {
-	if got := pct(0, 0); got != 100 {
-		t.Errorf("pct(0,0) = %v, want 100", got)
+	if got := pct(0, 0); got != nil {
+		t.Errorf("pct(0,0) = %v, want unknown", got)
 	}
-	if got := pct(1, 3); got != 33.33 {
+	if got := pct(1, 3); got == nil || *got != 33.33 {
 		t.Errorf("pct(1,3) = %v, want 33.33", got)
 	}
 }

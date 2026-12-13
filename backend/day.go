@@ -37,6 +37,7 @@ const (
 // dayMinute is one minute-of-day bucket. Zero value = no data; omitempty
 // keeps the sparse daytime-hours file small.
 type dayMinute struct {
+	Ts      int64   `json:"ts,omitempty"`      // Unix start; identifies the occurrence of a repeated local minute
 	DownTyp float64 `json:"downTyp,omitempty"` // typical active downlink, Mbps
 	Ping    float64 `json:"ping,omitempty"`    // median latency of answered pings, ms
 	Up      float64 `json:"up,omitempty"`      // mean uplink over active samples, Mbps
@@ -45,12 +46,23 @@ type dayMinute struct {
 	N       int     `json:"n,omitempty"`       // real (non-phantom) samples in the minute
 }
 
+// The trimmed mean and median cannot be resumed from the aggregate alone.
+// Retain only the open minute's inputs, at most one per second.
+type minuteSample struct {
+	Down  float64  `json:"down"`
+	Up    float64  `json:"up"`
+	Ping  *float64 `json:"ping,omitempty"`
+	Drop  float64  `json:"drop"`
+	Power *float64 `json:"power,omitempty"`
+}
+
 // dayFile is one local day, column-light and QML-friendly: index by
 // minute-of-day (0 = local midnight). LastTs is the aggregation watermark.
 type dayFile struct {
-	Date    string      `json:"date"`    // 2006-01-02, local
-	LastTs  int64       `json:"lastTs"`  // wall unix of the newest aggregated sample
-	Minutes []dayMinute `json:"minutes"` // len 1440, zero value = no data
+	Date    string         `json:"date"`    // 2006-01-02, local
+	LastTs  int64          `json:"lastTs"`  // wall unix of the newest aggregated sample
+	Minutes []dayMinute    `json:"minutes"` // len 1440, zero value = no data
+	Open    []minuteSample `json:"open,omitempty"`
 }
 
 func newDayFile(date string) dayFile {
@@ -61,13 +73,7 @@ func newDayFile(date string) dayFile {
 // tick loop, like every other daemon field.
 type dayAccum struct {
 	file      dayFile
-	minute    int       // minute-of-day of the in-progress bucket, -1 = none
-	downs     []float64 // parallel per-sample slices of the open bucket
-	ups       []float64
-	pings     []float64 // answered pings only
-	pingIdx   []int     // index into the parallel sample set, for shared "active" selection
-	drops     []float64
-	pows      []float64
+	minute    int  // minute-of-day of the in-progress bucket, -1 = none
 	dirty     bool // new samples since the last write
 	rolled    bool // a minute completed since the last write (force write)
 	lastWrite time.Time
@@ -75,8 +81,7 @@ type dayAccum struct {
 
 func (d *daemon) initDay(now time.Time) {
 	date := now.Format("2006-01-02")
-	d.day.file = newDayFile(date)
-	d.day.minute = -1
+	d.day = dayAccum{file: newDayFile(date), minute: -1}
 	d.loadDay(now)
 	d.pruneDays(now)
 }
@@ -102,6 +107,14 @@ func (d *daemon) loadDay(now time.Time) {
 	if err := json.Unmarshal(b, &df); err != nil || df.Date != date || len(df.Minutes) != dayMinutesPerDay {
 		d.vlog("day %s: unreadable (starting fresh)", date)
 		return
+	}
+	last := time.Unix(df.LastTs, 0).In(now.Location())
+	m := last.Hour()*60 + last.Minute()
+	if n := len(df.Open); n > 0 && n <= last.Second()+1 && df.Minutes[m].N == n &&
+		df.Minutes[m].Ts == last.Truncate(time.Minute).Unix() && last.Format("2006-01-02") == date {
+		d.day.minute = m
+	} else {
+		df.Open = nil
 	}
 	d.day.file = df
 }
@@ -143,6 +156,34 @@ func (d *daemon) pruneDaysIn(dir string, now time.Time) {
 	}
 }
 
+// A legacy partial snapshot has no inputs. Rebuild it only if the ring
+// still contains at least all the recorded seconds. Otherwise keep the
+// aggregate intact until the next minute instead of overwriting it with
+// the post-restart tail.
+func (d *daemon) feedHistory(samples []usageSample) {
+	f := &d.day.file
+	if d.day.minute < 0 && f.LastTs != 0 && len(samples) > 0 && len(f.Minutes) == dayMinutesPerDay {
+		last := time.Unix(f.LastTs, 0).In(samples[0].wall.Location())
+		m := last.Hour()*60 + last.Minute()
+		start := last.Truncate(time.Minute).Unix()
+		n := 0
+		for _, s := range samples {
+			if ts := s.wall.Unix(); ts >= start && ts <= f.LastTs {
+				n++
+			}
+		}
+		if n > 0 && n >= f.Minutes[m].N && last.Format("2006-01-02") == f.Date {
+			f.Minutes[m] = dayMinute{}
+			f.LastTs = start - 1
+		}
+	}
+	for _, s := range samples {
+		slot := (s.counter - 1) % ringSize
+		d.feedSample(s.wall, s.downBps/1e6, s.upBps/1e6,
+			d.arrays[aLat][slot], *d.arrays[aDrop][slot], d.arrays[aPow][slot])
+	}
+}
+
 // feedSample aggregates one real (non-phantom) sample with wall time ts.
 // Order is chronological (consume applies oldest first), which is what the
 // minute-rollover logic relies on. ts may predate the daemon start: the dish
@@ -163,32 +204,23 @@ func (d *daemon) feedSample(ts time.Time, downMbps, upMbps float64, pingMs *floa
 	if unix <= d.day.file.LastTs {
 		return // already aggregated (restart backfill overlap)
 	}
-	d.day.file.LastTs = unix
-
 	m := ts.Hour()*60 + ts.Minute()
-	if m != d.day.minute {
+	start := ts.Truncate(time.Minute).Unix()
+	if m != d.day.minute || d.day.file.LastTs < start {
 		if d.day.minute >= 0 {
 			d.finalizeMinute(false) // completes the previous bucket
 		}
+		// Local time may repeat during fall-back. A timestamped bucket can
+		// be replaced by its later occurrence, but never combine both.
+		old := d.day.file.Minutes[m]
+		if old.N > 0 && (old.Ts == 0 || old.Ts == start) {
+			return // saved aggregate without recoverable inputs
+		}
 		d.day.minute = m
-		d.day.downs = d.day.downs[:0]
-		d.day.ups = d.day.ups[:0]
-		d.day.pings = d.day.pings[:0]
-		d.day.pingIdx = d.day.pingIdx[:0]
-		d.day.drops = d.day.drops[:0]
-		d.day.pows = d.day.pows[:0]
+		d.day.file.Open = d.day.file.Open[:0]
 	}
-
-	d.day.downs = append(d.day.downs, downMbps)
-	d.day.ups = append(d.day.ups, upMbps)
-	d.day.drops = append(d.day.drops, dropRate)
-	if pingMs != nil {
-		d.day.pings = append(d.day.pings, *pingMs)
-		d.day.pingIdx = append(d.day.pingIdx, len(d.day.downs)-1)
-	}
-	if powerW != nil {
-		d.day.pows = append(d.day.pows, *powerW)
-	}
+	d.day.file.LastTs = unix
+	d.day.file.Open = append(d.day.file.Open, minuteSample{Down: downMbps, Up: upMbps, Ping: pingMs, Drop: dropRate, Power: powerW})
 	d.day.dirty = true
 }
 
@@ -199,7 +231,7 @@ func (d *daemon) finalizeMinute(partial bool) {
 	if m < 0 || m >= dayMinutesPerDay {
 		return
 	}
-	n := len(acc.downs)
+	n := len(acc.file.Open)
 	if n == 0 {
 		return
 	}
@@ -208,52 +240,36 @@ func (d *daemon) finalizeMinute(partial bool) {
 		need = dayMinActivePartial
 	}
 
-	out := dayMinute{N: n}
+	out := dayMinute{N: n, Ts: time.Unix(acc.file.LastTs, 0).Truncate(time.Minute).Unix()}
 
-	// Active = samples whose downlink clears the idle floor. Typical down is
-	// their mean after trimming the fastest 10% (ceil), the incumbent's
-	// "typical active throughput" approach; up is their plain mean.
-	var actDowns, actUps []float64
-	for i, v := range acc.downs {
-		if v >= dayIdleFloorMbps {
-			actDowns = append(actDowns, v)
-			actUps = append(actUps, acc.ups[i])
+	var actDowns, pings []float64
+	var up, drop, power float64
+	var metered int
+	for _, s := range acc.file.Open {
+		if s.Down >= dayIdleFloorMbps {
+			actDowns = append(actDowns, s.Down)
+			up += s.Up
+		}
+		if s.Ping != nil {
+			pings = append(pings, *s.Ping)
+		}
+		drop += s.Drop
+		if s.Power != nil {
+			power += *s.Power
+			metered++
 		}
 	}
 	if len(actDowns) >= need {
-		sort.Float64s(actDowns)
-		trim := len(actDowns) / 10
-		kept := actDowns[:len(actDowns)-trim]
-		var sum float64
-		for _, v := range kept {
-			sum += v
-		}
-		out.DownTyp = round(sum/float64(len(kept)), 2)
-		var usum float64
-		for _, v := range actUps {
-			usum += v
-		}
-		out.Up = round(usum/float64(len(actUps)), 2)
+		out.DownTyp = typicalActive(actDowns)
+		out.Up = round(up/float64(len(actDowns)), 2)
 	}
-
-	if len(acc.pings) > 0 {
-		sorted := append([]float64(nil), acc.pings...)
-		sort.Float64s(sorted)
-		out.Ping = round(percentile(sorted, 50), 1)
+	if len(pings) > 0 {
+		sort.Float64s(pings)
+		out.Ping = round(percentile(pings, 50), 1)
 	}
-
-	var dsum float64
-	for _, v := range acc.drops {
-		dsum += v
-	}
-	out.Drop = round(dsum/float64(n), 4)
-
-	if len(acc.pows) > 0 {
-		var psum float64
-		for _, v := range acc.pows {
-			psum += v
-		}
-		out.PowerW = round(psum/float64(len(acc.pows)), 1)
+	out.Drop = round(drop/float64(n), 4)
+	if metered > 0 {
+		out.PowerW = round(power/float64(metered), 1)
 	}
 
 	d.day.file.Minutes[m] = out
@@ -263,8 +279,10 @@ func (d *daemon) finalizeMinute(partial bool) {
 // rollDay closes out the previous local day and starts a new file.
 func (d *daemon) rollDay(now time.Time) {
 	if d.day.minute >= 0 {
-		d.finalizeMinute(true)
+		d.finalizeMinute(false)
+		d.day.file.Open = nil
 		d.day.minute = -1
+		d.day.dirty = true
 	}
 	if d.day.dirty {
 		d.writeDay(now, true)
@@ -318,25 +336,21 @@ func (d *daemon) persistDay(now time.Time, force bool) {
 // so the bar readout, the panel stat, and the day chart agree. Returns nil
 // when fewer than dayMinActivePartial active samples exist in the window.
 func typicalDownNow(arrays *[arrayCount][]*float64, newest int, lastSampleWall time.Time, now time.Time) *float64 {
-	if lastSampleWall.IsZero() {
-		return nil
-	}
-	var actDowns, actUps []float64
-	for k := 0; k < 60 && k <= newest; k++ {
-		if lastSampleWall.Add(-time.Duration(k) * time.Second).Before(now.Add(-time.Minute)) {
-			break
-		}
-		slot := ((newest-k)%ringSize + ringSize) % ringSize
-		if v := arrays[aDown][slot]; v != nil && *v >= dayIdleFloorMbps {
-			actDowns = append(actDowns, *v)
-			if u := arrays[aUp][slot]; u != nil {
-				actUps = append(actUps, *u)
-			}
+	var actDowns []float64
+	for v := range recentValues(arrays[aDown], newest, sampleWindow(lastSampleWall, now, 60)) {
+		if v >= dayIdleFloorMbps {
+			actDowns = append(actDowns, v)
 		}
 	}
 	if len(actDowns) < dayMinActivePartial {
 		return nil
 	}
+	v := typicalActive(actDowns)
+	return &v
+}
+
+// Trim the fastest 10% of active downloads. The caller owns the slice.
+func typicalActive(actDowns []float64) float64 {
 	sort.Float64s(actDowns)
 	trim := len(actDowns) / 10
 	kept := actDowns[:len(actDowns)-trim]
@@ -344,6 +358,5 @@ func typicalDownNow(arrays *[arrayCount][]*float64, newest int, lastSampleWall t
 	for _, v := range kept {
 		sum += v
 	}
-	v := round(sum/float64(len(kept)), 2)
-	return &v
+	return round(sum/float64(len(kept)), 2)
 }

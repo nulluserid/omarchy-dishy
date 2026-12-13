@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -155,6 +157,15 @@ var (
 // pruning pattern (day-YYYYMMDD.json, exact length) cannot match.
 // Mode 0600: state files carry the machine's public IP and location metadata.
 func atomicWrite(path string, data []byte) error {
+	return replaceFile(path, data, false)
+}
+
+// A reset or migration needs the data and the directory entry on disk
+// before success. A failure after rename is distinct: readers already see
+// the replacement, so never write the old in-memory ledger back over it.
+var errAfterRename = errors.New("replacement visible but directory sync failed")
+
+func replaceFile(path string, data []byte, durable bool) error {
 	dir, base := filepath.Split(path)
 	if dir == "" {
 		dir = "."
@@ -171,6 +182,9 @@ func atomicWrite(path string, data []byte) error {
 	if err == nil {
 		err = writeTemp(f, data)
 	}
+	if err == nil && durable {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
@@ -179,6 +193,15 @@ func atomicWrite(path string, data []byte) error {
 	}
 	if err != nil {
 		os.Remove(tmp)
+	} else if durable {
+		parent, e := os.Open(dir)
+		if e == nil {
+			e = parent.Sync()
+			parent.Close()
+		}
+		if e != nil {
+			return fmt.Errorf("%w: %v", errAfterRename, e)
+		}
 	}
 	return err
 }
@@ -198,54 +221,85 @@ func marshalCompact(v any) ([]byte, error) {
 // marshal failure skips the write (last-good-wins — a hostile value never
 // replaces a good file with an empty one).
 func (d *daemon) persist(now time.Time, sf *statusFile, hf *histFile) {
-	write := func(name string, v any) {
-		b, err := marshalCompact(v)
-		if err != nil {
-			d.vlog("marshal %s: %v — keeping last good file", name, err)
-			return
-		}
-		if err := atomicWrite(filepath.Join(d.cfg.dir, name), b); err != nil {
-			d.vlog("write %s: %v", name, err)
-		}
+	if !sf.Pending && d.daily.Version == dailyVersion && d.pendingID == "" {
+		d.dailyDirty = true
+		d.flushDaily()
 	}
-	write("status.json", sf)
-	if hf != nil {
-		write("hist.json", hf)
+	if sf.Pending || d.dailyDirty || d.pendingID != "" || d.daily.Date != now.Format(time.DateOnly) || sf.Dish.ID != d.dishID {
+		sf.Usage = usageStats{}
 	}
-	d.writeStat("daily.json", d.daily)
-	d.persistDay(now, d.cfg.once)
+	if !sf.Ok || !sf.Usage.Valid || d.failed != 0 || d.dishID == "" {
+		d.resetGuard = ""
+	} else if d.resetGuard == "" {
+		d.resetGuard = newResetGuard()
+	}
+	sf.Usage.ResetGuard = d.resetGuard
+	if !sf.Pending {
+		d.persistDay(now, d.cfg.once)
+		d.saveOutages()
+		// Only advertise a revision after the history rename succeeds.
+		// Never reuse it, even if the following status write fails.
+		if hf != nil {
+			hf.WatchID, hf.HistRevision = d.watchID, d.histRevision+1
+			if d.writeShared("hist.json", hf) {
+				d.histRevision = hf.HistRevision
+			}
+		}
+		sf.WatchID, sf.HistRevision = d.watchID, d.histRevision
+	}
+	d.writeShared("status.json", sf)
 	d.lastFile = sf
 }
 
-// writeStat writes into the current dish's partition (statDir), logging
-// failures like the shared-file writer. The directory is ensured so a
-// partition deleted by the retention sweep self-heals on the dish's return
-// (CONTRACT.md v4 retention).
-func (d *daemon) writeStat(name string, v any) {
-	d.ensureStatDir()
+func (d *daemon) writeShared(name string, v any) bool {
 	b, err := marshalCompact(v)
-	if err != nil {
-		d.vlog("marshal %s: %v — keeping last good file", name, err)
-		return
+	if err == nil {
+		err = atomicWrite(filepath.Join(d.cfg.dir, name), b)
 	}
-	if err := atomicWrite(filepath.Join(d.statDir(), name), b); err != nil {
+	if err != nil {
 		d.vlog("write %s: %v", name, err)
 	}
+	return err == nil
+}
+
+func (d *daemon) saveDaily(df dailyFile, durable bool) error {
+	if d.dishDir == "" || df.Version != dailyVersion {
+		return errors.New("no writable dish ledger")
+	}
+	if !d.ensureStatDir() {
+		return errors.New("unsafe dish partition")
+	}
+	b, err := marshalCompact(df)
+	if err != nil {
+		return err
+	}
+	return replaceFile(filepath.Join(d.dishDir, "daily.json"), b, durable)
+}
+
+// A transient failure leaves one complete in-memory checkpoint to retry,
+// including the counter that prevents rebooking an already applied batch.
+func (d *daemon) flushDaily() bool {
+	if d.dailyDirty {
+		if err := d.saveDaily(d.daily, false); err != nil {
+			d.vlog("daily.json: %v", err)
+			return false
+		}
+		d.dailyDirty = false
+	}
+	return true
 }
 
 // ensureStatDir creates the current dish's partition directory when missing
 // — and tightens it then, once, the way a switch does. An existing directory
 // is left alone: this runs on every tick.
-func (d *daemon) ensureStatDir() {
+func (d *daemon) ensureStatDir() bool {
 	if d.dishDir == "" {
-		return
+		return true
 	}
-	if _, err := os.Stat(d.dishDir); err == nil {
-		return
+	if ownedDirectory(filepath.Join(d.cfg.dir, dishesDirName)) && ownedDirectory(d.dishDir) {
+		return true
 	}
-	if err := os.MkdirAll(d.dishDir, 0o700); err == nil {
-		d.securePartition()
-	}
+	return d.preparePartition(d.dishID, true)
 }
 
 // maxDailyBytes caps the daily.json the daemon will load. The one it writes
@@ -257,11 +311,14 @@ const maxDailyBytes = 16 << 10
 // this daemon wrote: it is reported as an error, and the caller treats it
 // exactly like any other unreadable file.
 func readCapped(path string, max int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", filepath.Base(path))
+	}
 	b, err := io.ReadAll(io.LimitReader(f, max+1))
 	if err != nil {
 		return nil, err
@@ -272,49 +329,92 @@ func readCapped(path string, max int64) ([]byte, error) {
 	return b, nil
 }
 
-// loadDaily restores the current dish's usage counters; missing/corrupt
-// starts fresh — as does a file too large to be one this daemon wrote.
-// A file without a retention stamp (≤ v1.4 partition, legacy
-// root file) is seeded from its mtime: the stamp then freezes and the
-// retention sweep ages the dish out from load time even though later writes
-// (including fail ticks) rewrite the file.
-func (d *daemon) loadDaily() {
-	b, err := readCapped(filepath.Join(d.statDir(), "daily.json"), maxDailyBytes)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			d.vlog("daily.json: %v (starting fresh)", err)
-		}
-		return
-	}
+// Never interpret a partial document or a future schema as an empty or
+// unversioned ledger. A blocked load leaves Version zero: neither ordinary
+// ticks nor a manual reset can then overwrite the original.
+func decodeDaily(b []byte) (dailyFile, error) {
 	var df dailyFile
-	if err := json.Unmarshal(b, &df); err != nil {
-		d.vlog("daily.json: %v (starting fresh)", err)
-		return
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&df); err != nil {
+		return dailyFile{}, err
 	}
-	if df.LastSeen == 0 {
-		if fi, err := os.Stat(filepath.Join(d.statDir(), "daily.json")); err == nil {
-			df.LastSeen = fi.ModTime().Unix()
-		}
+	var fields struct {
+		Version            json.RawMessage
+		DownBytes, UpBytes *int64
+		AllTime            struct{ DownBytes, UpBytes *int64 }
 	}
-	d.daily = df
+	a := df.AllTime
+	if err := json.Unmarshal(b, &fields); err != nil || fields.DownBytes == nil || fields.UpBytes == nil ||
+		fields.AllTime.DownBytes == nil || fields.AllTime.UpBytes == nil ||
+		df.DownBytes < 0 || df.UpBytes < 0 || a.DownBytes < 0 || a.UpBytes < 0 ||
+		df.DownBytes >= math.MaxInt64-a.DownBytes || df.UpBytes >= math.MaxInt64-a.UpBytes ||
+		df.ObservedS < 0 || a.ObservedS < 0 || df.ObservedS >= math.MaxInt64-a.ObservedS ||
+		!df.Carry.valid() || !a.Carry.valid() {
+		return dailyFile{}, errors.New("invalid daily counters")
+	}
+	if _, err := time.Parse(time.DateOnly, df.Date); err != nil {
+		return dailyFile{}, err
+	}
+	if fields.Version == nil && df.Uncorrected == nil && df.Since == 0 && df.Cutoff == 0 &&
+		df.Checkpoint == (usageCheckpoint{}) && df.ObservedS == 0 && a.ObservedS == 0 {
+		return df, nil
+	}
+	if df.Version != dailyVersion || df.Since <= 0 || df.Cutoff <= 0 || df.Checkpoint.Ts < 0 ||
+		df.Checkpoint.SkipThrough > df.Checkpoint.Counter || df.Checkpoint.FrozenAt < 0 ||
+		(df.Checkpoint.Ts == 0 && df.Checkpoint.Counter != 0) {
+		return dailyFile{}, errors.New("unknown or incomplete daily schema")
+	}
+	return df, nil
 }
 
-// rollDaily moves today's bytes into allTime on local date change.
-func (d *daemon) rollDaily(now time.Time) {
-	today := now.Format("2006-01-02")
-	if d.daily.Date == today {
+// Migrate only this retained dish, before any roll. Keep the old bytes and
+// their original date together in the very replacement that excludes them.
+func (d *daemon) loadDaily(now time.Time, switched bool) {
+	d.daily, d.dailyDirty, d.resetGuard = dailyFile{}, false, ""
+	if d.dishDir == "" {
+		return // the pre-partition root could contain a mixture of dishes
+	}
+	path := filepath.Join(d.dishDir, "daily.json")
+	b, err := readCapped(path, maxDailyBytes)
+	var df dailyFile
+	switch {
+	case os.IsNotExist(err):
+		df = dailyFile{Version: dailyVersion, Since: now.Unix(), Cutoff: now.Unix()}
+	case err != nil:
+		d.vlog("daily.json: %v (usage disabled)", err)
 		return
+	default:
+		fi, statErr := os.Lstat(path)
+		if statErr != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o200 == 0 ||
+			int(fi.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+			d.vlog("daily.json: unsafe or read-only (usage disabled)")
+			return
+		}
+		df, err = decodeDaily(b)
+		if err != nil {
+			d.vlog("daily.json: %v (usage disabled)", err)
+			return
+		}
+		if df.LastSeen == 0 {
+			df.LastSeen = fi.ModTime().Unix()
+		}
+		if df.Version == 0 {
+			df.Uncorrected = &legacyUsage{df.Date, df.DownBytes, df.UpBytes, df.AllTime}
+			df.DownBytes, df.UpBytes, df.AllTime = 0, 0, dailyAllTime{}
+			df.Version, df.Since, df.Cutoff = dailyVersion, now.Unix(), now.Unix()
+			if err := d.saveDaily(df, true); err != nil {
+				d.vlog("daily.json: migration failed: %v (usage disabled)", err)
+				return
+			}
+		}
 	}
-	if d.daily.Date != "" {
-		d.daily.AllTime.DownBytes += d.daily.DownBytes
-		d.daily.AllTime.UpBytes += d.daily.UpBytes
+	if switched || df.Checkpoint.Ts == 0 {
+		df.Cutoff = max(now.Unix(), df.Cutoff)
+		df.Checkpoint = usageCheckpoint{}
 	}
-	d.daily.Date = today
-	d.daily.DownBytes = 0
-	d.daily.UpBytes = 0
-	d.daily.OnlineS = 0
-	d.daily.TotalS = 0
-	d.daily.Outages = 0
+	d.daily = df
+	d.rollDaily(now)
 }
 
 // appendEvent appends one JSONL event, rotating to events.old.jsonl first

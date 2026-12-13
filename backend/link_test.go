@@ -179,7 +179,6 @@ func readJSON(t *testing.T, dir, name string) map[string]any {
 func TestGoodTickIdleSkipsHistWrite(t *testing.T) {
 	dir := t.TempDir()
 	d := newDaemon(config{interval: 2 * time.Second, idleInterval: 10 * time.Second, idleHistInterval: 60 * time.Second, mapInterval: time.Minute, geoInterval: 5 * time.Minute, geoTransitionInterval: time.Second, dir: dir}, mkStub())
-	d.startWall = t0.Add(-time.Hour)
 
 	d.goodTick(t0, onlineStatus(), false, false, 10*time.Second)
 
@@ -198,11 +197,11 @@ func TestGoodTickIdleSkipsHistWrite(t *testing.T) {
 		t.Fatalf("status ts = %v", sf["ts"])
 	}
 	df := readJSON(t, filepath.Join(dir, "dishes", "ut-test"), "daily.json")
-	if df["totalS"].(float64) != 10 {
-		t.Fatalf("daily.totalS = %v, want 10 (elapsed dt)", df["totalS"])
+	if df["totalS"].(float64) != 0 {
+		t.Fatalf("daily.totalS = %v, want 0 (first observation)", df["totalS"])
 	}
-	if df["onlineS"].(float64) != 10 {
-		t.Fatalf("daily.onlineS = %v, want 10", df["onlineS"])
+	if df["onlineS"].(float64) != 0 {
+		t.Fatalf("daily.onlineS = %v, want 0", df["onlineS"])
 	}
 }
 
@@ -211,7 +210,6 @@ func TestGoodTickActiveWritesHist(t *testing.T) {
 	c := mkStub()
 	c.mapRes = &dish.DishGetObstructionMapResponse{NumRows: 4, NumCols: 4, Snr: make([]float32, 16)}
 	d := newDaemon(config{interval: 2 * time.Second, idleHistInterval: 60 * time.Second, geoInterval: 5 * time.Minute, geoTransitionInterval: time.Second, dir: dir}, c)
-	d.startWall = t0.Add(-time.Hour)
 
 	d.goodTick(t0, onlineStatus(), true, true, 2*time.Second)
 
@@ -233,7 +231,6 @@ func TestFailTickOffNetworkFreeze(t *testing.T) {
 
 	d := newDaemon(config{interval: 2 * time.Second, idleInterval: 10 * time.Second, idleHistInterval: 60 * time.Second, dir: dir}, mkStub())
 	d.cfg.dir = dir
-	d.startWall = t0.Add(-time.Hour)
 	d.daily = dailyFile{DownBytes: 5, UpBytes: 1, OnlineS: 100, TotalS: 100, AllTime: dailyAllTime{DownBytes: 9, UpBytes: 3}}
 
 	// Machine parked on a non-Starlink network: classify off via fresh geo.
@@ -253,7 +250,7 @@ func TestFailTickOffNetworkFreeze(t *testing.T) {
 		t.Fatalf("daily counters moved while off-network: %+v", d.daily)
 	}
 	if d.sessionS != 0 {
-		t.Fatalf("sessionS = %d, want 0", d.sessionS)
+		t.Fatalf("sessionS = %v, want 0", d.sessionS)
 	}
 	sf := readJSON(t, dir, "status.json")
 	link, _ := sf["link"].(map[string]any)
@@ -329,7 +326,7 @@ func TestGraceHoldNoOutageNotificationsOrBooking(t *testing.T) {
 		t.Fatal("grace hold opened an outage track")
 	}
 	if d.daily.TotalS != 0 || d.sessionS != 0 || d.daily.Outages != 0 {
-		t.Fatalf("grace hold booked downtime: daily=%+v sessionS=%d", d.daily, d.sessionS)
+		t.Fatalf("grace hold booked downtime: daily=%+v sessionS=%v", d.daily, d.sessionS)
 	}
 	if d.link.OnStarlink {
 		t.Fatal("15 min with no evidence never converged to hidden")
@@ -344,13 +341,13 @@ func TestSuspendClamp(t *testing.T) {
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, mkStub())
 	d.warm = true
-	d.geo.Ts = time.Now().Unix() // fresh: maybeFetchGeo must not fire a live lookup
-	// Simulate suspend: last tick 8 h ago. The booked dt must be capped so
-	// the whole sleep never lands in daily/session counters.
+	d.lastGeoLaunch = time.Now() // keep the egress clock parked across the simulated gap
+	// Simulate suspend: the last observation was eight hours ago.
 	d.lastTickAt = time.Now().Add(-8 * time.Hour)
+	d.goodTick(d.lastTickAt, onlineStatus(), false, false, 0)
 	d.tick(false)
-	if d.daily.TotalS != 30 || d.sessionS != 30 {
-		t.Fatalf("suspend booked TotalS=%d sessionS=%d, want 30/30 (capped)", d.daily.TotalS, d.sessionS)
+	if d.daily.TotalS != 0 || d.sessionS != 0 {
+		t.Fatalf("suspend booked TotalS=%v sessionS=%v, want 0/0", d.daily.TotalS, d.sessionS)
 	}
 }
 
@@ -366,7 +363,7 @@ func TestAnnounceWindowCap(t *testing.T) {
 	d.warm = true
 	// Returning from a long stretch away (2 h ingest gap): an outage that
 	// started (and probably ended) an hour ago must watermark only,
-	// while one that truly just started still announces.
+	// as must a more recent completed event.
 	old := []*dish.DishOutage{{
 		Cause:            dish.DishOutage_BOOTING,
 		StartTimestampNs: (t0.Unix() - 3600) * 1e9,
@@ -376,7 +373,7 @@ func TestAnnounceWindowCap(t *testing.T) {
 	if sent != 0 || d.openOutage != nil {
 		t.Fatalf("stale outage announced on resume: sent=%d track=%v", sent, d.openOutage)
 	}
-	if d.maxDishOutageStart != t0.Unix()-3600 {
+	if d.maxDishOutageStart != (t0.Unix()-3600)*1e9 {
 		t.Fatalf("watermark not advanced: %d", d.maxDishOutageStart)
 	}
 	recent := []*dish.DishOutage{{
@@ -385,8 +382,8 @@ func TestAnnounceWindowCap(t *testing.T) {
 		DurationNs:       20 * 1e9,
 	}}
 	d.observeDishOutages(recent, t0.Add(time.Second), 2*time.Hour)
-	if sent != 1 || d.openOutage == nil {
-		t.Fatalf("recent outage not announced: sent=%d track=%v", sent, d.openOutage)
+	if sent != 0 || d.openOutage != nil {
+		t.Fatalf("recovered outage announced: sent=%d track=%v", sent, d.openOutage)
 	}
 }
 
@@ -466,7 +463,7 @@ func TestApplyGeoDoesNotStampDish(t *testing.T) {
 	}
 
 	d.lastDishOK = false
-	d.applyGeo(geoInfo{Ts: now.Unix() + 1, IsStarlink: false, ASN: "AS11404", Org: "Qwest"})
+	d.applyGeo(geoInfo{Ts: now.Unix(), IsStarlink: false, ASN: "AS11404", Org: "Qwest"})
 	if d.link.OnStarlink || d.link.Reason != "egress-other" {
 		t.Fatalf("fresh geo without dish belief: %+v", d.link)
 	}
@@ -479,7 +476,6 @@ func TestGeoPublishExpires(t *testing.T) {
 	// an address the machine may have left (moved to IPv6-only: from then
 	// on every lookup fails).
 	d := newDaemon(config{dir: t.TempDir()}, mkStub())
-	d.startWall = t0.Add(-time.Hour)
 	d.geo = geoInfo{IP: "203.0.113.7", IsStarlink: true, ASN: starlinkASN, Org: "Starlink"}
 	for _, tc := range []struct {
 		age     time.Duration

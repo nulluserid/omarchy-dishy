@@ -135,13 +135,18 @@ detect_mode() {
 
 cmd_up() {
     local daemon=${DAEMON:-} mode=${MODE:-} state path demo out state_name live
-    local env_extra=() args=(-t "$GRPC" -v) i
+    local env_extra=() args=(-t "$GRPC" -v) seed_args=() i anchor
     command -v jq > /dev/null || die "jq is required"
     command -v ss > /dev/null || die "ss (iproute2) is required"
     [ -n "$daemon" ] || die "set DAEMON=/path/to/starlinkd: the kit never picks a daemon for you"
     [ -x "$daemon" ] || die "DAEMON=$daemon is not an executable file"
     daemon=$(cd "$(dirname "$daemon")" && pwd)/$(basename "$daemon")
     case "$SCENARIO" in clean|busy|trouble) ;; *) die "SCENARIO must be clean, busy or trouble" ;; esac
+    case "${SEED:-corrected}" in
+        corrected) ;;
+        legacy) seed_args+=(-legacy-seed) ;;
+        *) die "SEED must be corrected or legacy" ;;
+    esac
     [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] \
         || die "XDG_RUNTIME_DIR must be set: the daemon's panel socket and state-dir link live there"
     case "$RUN" in /*) ;; *) RUN=$PWD/$RUN ;; esac
@@ -188,8 +193,10 @@ cmd_up() {
             || die "could not build dishdemo (backend/build.sh generates the gen/ it needs)"
     fi
 
-    "$demo" -seed "$state" -scenario "$SCENARIO" -listen "$GRPC"
-    "$demo" -listen "$GRPC" -geo-listen "$GEO" -scenario "$SCENARIO" -v >> "$RUN/dishdemo.log" 2>&1 < /dev/null &
+    # Keep boot time, cursor and outages identical even across a minute boundary.
+    anchor=$(date +%s)
+    "$demo" -seed "$state" "${seed_args[@]}" -anchor "$anchor" -scenario "$SCENARIO" -listen "$GRPC"
+    "$demo" -listen "$GRPC" -geo-listen "$GEO" -scenario "$SCENARIO" -anchor "$anchor" -v >> "$RUN/dishdemo.log" 2>&1 < /dev/null &
     record_pid dishdemo $!
     for i in $(seq 1 50); do
         out=$(tcp_listeners "${GRPC##*:}")

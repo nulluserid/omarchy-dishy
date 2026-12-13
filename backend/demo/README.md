@@ -36,7 +36,9 @@ demo/demo.sh down
 
 By hand, without the runner: `go run ./demo/dishdemo -scenario busy -v` serves
 the fake dish, and `go run ./demo/dishdemo -seed <empty directory>` only
-seeds one.
+seeds one. Add `-legacy-seed` to exercise migration. To pair a seed with a
+server, pass the same `-scenario` and `-anchor <Unix seconds>` to both. The
+runner does this automatically. Rebuild older cached demo binaries before use.
 
 `up` builds `dishdemo` into the run directory if it is missing, seeds a
 fresh sandbox state directory, starts the fake dish on `127.0.0.1:9210`
@@ -56,6 +58,7 @@ Variables:
 | `DAEMON` | The starlinkd binary to run. Required for `up`; the kit never picks one. |
 | `DEMO` | An existing `dishdemo` binary. Default: built into the run directory when missing. |
 | `SCENARIO` | `clean` (default), `busy` or `trouble`. |
+| `SEED` | `corrected` (default) or `legacy` for a pre-upgrade partition. |
 | `MODE` | `new` or `legacy`; detected from the daemon's `-h` output when unset. |
 | `RUN` | The run directory. Default `$XDG_RUNTIME_DIR/dishy-demo`; must be outside the repository. |
 | `NOTIFY` | Default: the daemon runs with an empty `PATH` and finds no `notify-send`. `on` leaves your `PATH` for it. |
@@ -91,7 +94,7 @@ sharing it would reach the live daemon's socket.
 | Scenario | What the widget shows |
 |---|---|
 | `clean` (default) | ONLINE. Latency waves around 22–35 ms with occasional 1–2 s spikes to 60–90 ms, about 0.2 % dropped pings; downlink 40–150 Mbps in bursts, uplink 8–25 Mbps, 25–45 W; three dish-reported outages in the last 24 h; under 0.5 % obstruction. |
-| `busy` | ONLINE with a sustained heavy download: 150–250 Mbps down, latency a little higher. |
+| `busy` | ONLINE with a sustained heavy download: 150–250 Mbps down, latency a little higher. A seven-second obstruction in the last 15 minutes and, in the corrected seed, a separate local loss of contact 90 minutes ago. |
 | `trouble` | SEARCHING for 38 minutes: every ping dropped, alerts *Mast not near vertical*, *Install pending*, *Obstruction map reset*, a software update at 100 % waiting for a reboot, several recent outages. |
 
 The obstruction map is the Mini's 123×123 grid: −1 outside the unit circle and
@@ -100,15 +103,19 @@ clearance low on one side, clear sky elsewhere. Stow, Unstow and Reboot from
 the panel are answered with success and logged; they do not change the
 scenario. To switch, run `down` and `up` again with another `SCENARIO`.
 
-The seed writes what a daemon that had been running since yesterday would have
-by now: yesterday's minute-by-minute history, whole — 1440 minutes, `lastTs`
-the last second of yesterday — and today's (the daemon itself backfills the
-newest 15 minutes from the dish's ring), `daily.json`, `events.jsonl` for
-today's outages, and a `config.json` whose target is the fake dish. Yesterday's
-file is there for the panel's Last 24h chart, which then has a full window at
-any hour; the daemon itself never reads it, and its bytes are not today's. It
-only ever writes into an empty directory, with mode 0600 for files and 0700 for
-directories.
+The dish counts completed seconds since boot. `current` is exclusive: when
+nonzero, slot `(current - 1) % 900` matches status for that second. The wire
+uses GPS nanoseconds for outage starts. The per-dish `outages.json` uses Unix
+nanoseconds, with `dish` and `local` incidents each stored oldest first.
+
+The default seed writes both local days' completed chart minutes, a per-dish
+`daily.json` (version 2) and `outages.json`, and `config.json` targeting the fake dish.
+The daemon can fill the open minute from history. Usage includes that minute:
+the seed sums raw one-second rates through its checkpoint, with yesterday's
+bytes and coverage separate so **Clear prior days** has something to clear.
+The legacy seed writes both old byte buckets and an unscoped `events.jsonl`
+instead of the checkpoint and scoped events. Both modes require an empty
+directory, with mode 0600 for files and 0700 for directories.
 
 ## Privacy rule
 

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -191,6 +193,7 @@ func (d *daemon) setTarget(target string) error {
 	old := d.conn
 	d.conn = nc
 	d.client = api.NewDeviceClient(nc)
+	d.resetGuard = "" // require a new identity-verified tick at this target
 	d.cfg.target = t
 	if err := writeDaemonConfig(d.cfg.dir, daemonConfig{Target: t, LastDish: d.dishID}); err != nil {
 		d.vlog("write %s: %v", configName, err)
@@ -276,14 +279,65 @@ func (d *daemon) startControl() error {
 				time.Sleep(controlAcceptRetry)
 				continue
 			}
-			go serveControlConn(c, d.ctrlCh)
+			go serveControlConn(c, d.ctrlCh, d.resetCh)
 		}
 	}()
 	d.vlog("control socket: %s", path)
 	return nil
 }
 
-func serveControlConn(c net.Conn, ch chan<- string) {
+const (
+	resetTTL       = 5 * time.Second
+	resetCommitted = "committed\n"
+)
+
+type resetRequest struct {
+	guard   string
+	expires time.Time
+	result  chan bool
+}
+
+func newResetGuard() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func validResetGuard(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// Runs only in the tick loop. Refuse to jump a queued target change, or
+// to act on a status that has gone stale while waiting (including suspend).
+func (d *daemon) resetUsage(req resetRequest, now time.Time) bool {
+	sf := d.lastFile
+	if !now.Before(req.expires) || !now.Round(0).Before(req.expires.Round(0)) || len(d.ctrlCh) != 0 ||
+		d.pendingID != "" || d.failed != 0 || d.dailyDirty || d.dishID == "" ||
+		req.guard == "" || req.guard != d.resetGuard || sf == nil || !sf.Ok || !sf.Usage.Valid ||
+		sf.Dish.ID != d.dishID || sf.Usage.ResetGuard != req.guard || sf.Usage.Date != d.daily.Date ||
+		d.daily.Date != now.Format(time.DateOnly) || sf.Ts > now.Unix() || now.Unix()-sf.Ts > 30 {
+		return false
+	}
+	next := d.daily
+	next.AllTime = dailyAllTime{}
+	next.Since = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	err := d.saveDaily(next, true)
+	if err != nil && !errors.Is(err, errAfterRename) {
+		d.vlog("reset usage: %v", err)
+		return false
+	}
+	d.daily, d.resetGuard = next, newResetGuard()
+	sf.Usage = d.buildUsage()
+	sf.Usage.ResetGuard = d.resetGuard
+	// Refresh only the usage block. The status and history ages must stand.
+	return d.writeShared("status.json", sf) && err == nil
+}
+
+func serveControlConn(c net.Conn, ch chan<- string, resets chan<- resetRequest) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(2 * time.Second))
 	// 512 covers every legal command ('set host ' + a 253-byte-cap target
@@ -309,6 +363,29 @@ func serveControlConn(c net.Conn, ch chan<- string) {
 	cmd := strings.TrimSpace(string(b[:end]))
 	forward := ""
 	switch {
+	case strings.HasPrefix(cmd, "reset-usage "):
+		guard := strings.TrimPrefix(cmd, "reset-usage ")
+		if !validResetGuard(guard) {
+			_, _ = io.WriteString(c, "bad\n")
+			return
+		}
+		req := resetRequest{guard, time.Now().Add(resetTTL), make(chan bool, 1)}
+		c.SetDeadline(req.expires.Add(time.Second))
+		reply := "busy\n"
+		select {
+		case resets <- req:
+			reply = "rejected\n"
+			select {
+			case ok := <-req.result:
+				if ok {
+					reply = resetCommitted
+				}
+			case <-time.After(time.Until(req.expires)):
+			}
+		default:
+		}
+		_, _ = io.WriteString(c, reply)
+		return
 	case cmd == "open" || cmd == "close" || cmd == "alive":
 		// `alive` is the widget's liveness heartbeat: same validation, same
 		// queue, same reply as the panel commands.
@@ -350,8 +427,9 @@ func serveControlConn(c net.Conn, ch chan<- string) {
 // with its usage line on any mode it does not know — new QML against an old
 // binary starts nothing.
 func runPanel(args []string) int {
-	if len(args) != 1 || (args[0] != "open" && args[0] != "close" && args[0] != "alive") {
-		fmt.Fprintln(os.Stderr, "usage: starlinkd panel open|close|alive")
+	reset := len(args) == 2 && args[0] == "reset-usage" && validResetGuard(args[1])
+	if !reset && (len(args) != 1 || (args[0] != "open" && args[0] != "close" && args[0] != "alive")) {
+		fmt.Fprintln(os.Stderr, "usage: starlinkd panel open|close|alive|reset-usage <guard>")
 		return 2
 	}
 	path := controlSocketPath()
@@ -366,9 +444,18 @@ func runPanel(args []string) int {
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := io.WriteString(c, args[0]+"\n"); err != nil {
+	if _, err := io.WriteString(c, strings.Join(args, " ")+"\n"); err != nil {
 		fmt.Fprintf(osStderr, "starlinkd: control socket: %v\n", err)
 		return 1
+	}
+	if reset {
+		c.SetReadDeadline(time.Now().Add(resetTTL + time.Second))
+		reply, err := io.ReadAll(io.LimitReader(c, 32))
+		if err != nil || string(reply) != resetCommitted {
+			fmt.Fprintln(osStderr, "starlinkd: reset not confirmed; refresh usage")
+			return 1
+		}
+		return 0
 	}
 	if args[0] != "alive" {
 		return 0
@@ -417,6 +504,12 @@ func runSetHost(args []string) int {
 		fmt.Fprintf(osStderr, "starlinkd: state dir: %v\n", err)
 		return 1
 	}
+	lock, err := lockState(dir)
+	if err != nil {
+		fmt.Fprintf(osStderr, "starlinkd: %v\n", err)
+		return 1
+	}
+	defer lock.Close()
 	if err := writeTargetConfig(dir, t); err != nil {
 		fmt.Fprintf(osStderr, "starlinkd: %v\n", err)
 		return 1

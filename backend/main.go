@@ -5,6 +5,7 @@
 //	starlinkd [-t host:port] [-interval 2s] [-idle-interval 10s] [-idle-exit <duration>] [-once] [-v] [-geo-url https://ifconfig.co/json]
 //	starlinkd stow|unstow|reboot [-t host:port]
 //	starlinkd panel open|close|alive
+//	starlinkd panel reset-usage <guard>
 //	starlinkd set host <host[:port]>
 //	starlinkd read-events
 //
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"syscall"
 	"time"
 
 	api "starlinkd/gen/spacex_api/device/device"
@@ -45,6 +47,20 @@ func main() {
 		}
 	}
 	os.Exit(run(os.Args[1:]))
+}
+
+// Lock the directory inode itself. Aliases and the socket-less -once path
+// must contend with the daemon before either can publish or sweep state.
+func lockState(dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("state directory lock: %w", err)
+	}
+	return f, nil
 }
 
 func run(args []string) int {
@@ -95,6 +111,12 @@ func run(args []string) int {
 		fmt.Fprintf(osStderr, "starlinkd: state dir: %v\n", err)
 		return 1
 	}
+	lock, err := lockState(dir)
+	if err != nil {
+		fmt.Fprintf(osStderr, "starlinkd: %v\n", err)
+		return 1
+	}
+	defer lock.Close()
 	// Daemon mode only: -once returns further down without publishing, and
 	// the CLI subcommands never reach run(). A runtime dir that is not this
 	// user's alone is a quiet skip (the consumers fall back to the env
@@ -145,18 +167,10 @@ func run(args []string) int {
 		idleExit:              *idleExit,
 	}, api.NewDeviceClient(conn))
 	d.conn = conn
-	// Per-dish partitions: preload the last-seen dish's counters so restarts
-	// (and fail ticks while that dish is down) land in the right partition.
-	// With no identity on record, the legacy top-level files keep startup
-	// behavior until the first good tick switches to a partition.
-	d.adoptLastDish(time.Now())
-	if d.dishDir == "" {
-		d.loadDaily()
-		d.initDay(time.Now())
-	}
-	// Retention sweep: drop dish partitions (and legacy root day files)
-	// idle past the window, before the first tick books anything.
-	d.tidyDishes(time.Now())
+	// Retire expired partitions before loading or migrating the last dish.
+	now := time.Now()
+	d.tidyDishes(now)
+	d.adoptLastDish(now)
 
 	if *once {
 		d.tick(true)
@@ -195,6 +209,9 @@ func run(args []string) int {
 				return 0
 			}
 			d.tick(d.panelActive(now))
+		case req := <-d.resetCh:
+			tm.Stop()
+			req.result <- d.resetUsage(req, time.Now())
 		case cmd := <-d.ctrlCh:
 			if !tm.Stop() {
 				select {
