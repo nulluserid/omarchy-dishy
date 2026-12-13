@@ -16,11 +16,11 @@ fail() { echo "License check: $*" >&2; exit 1; }
 
 # A dependency/toolchain change requires reviewing its terms, not just accepting
 # whatever LICENSE happens to exist. Include optional AUTHORS/PATENTS verbatim.
-compiler=go1.27.4
+compiler=go1.27.5
 components=(
-    'golang.org/x/net|v0.62.0|LICENSE PATENTS'
-    'golang.org/x/sys|v0.49.0|LICENSE PATENTS'
-    'golang.org/x/text|v0.43.0|LICENSE PATENTS'
+    'golang.org/x/net|v0.64.0|LICENSE PATENTS'
+    'golang.org/x/sys|v0.50.0|LICENSE PATENTS'
+    'golang.org/x/text|v0.44.0|LICENSE PATENTS'
     'google.golang.org/genproto/googleapis/rpc|v0.0.0-20260706201446-f0a921348800|LICENSE'
     'google.golang.org/grpc|v1.84.0|LICENSE NOTICE.txt AUTHORS'
     'google.golang.org/protobuf|v1.36.12|LICENSE PATENTS'
