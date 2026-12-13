@@ -50,11 +50,9 @@ BarWidget {
   // `visible: false` collapses the ModuleSlot to zero width, keeping layout
   // position. Setting: autoHide on/off.
   readonly property bool autoHide: String(root.setting("autoHide", "on")) === "on"
-  readonly property bool offNetwork: Model.isOffNetwork(root.statusData)
+  readonly property bool offNetwork: !root.stale && Model.isOffNetwork(root.statusData)
   visible: !root.autoHide || !root.offNetwork
-  onOffNetworkChanged: {
-    if (root.offNetwork) root.close() // dashboard never stays open when hidden
-  }
+  onVisibleChanged: if (!root.visible && root.opened) root.close()
 
   // Bar read cadence. While visible, the user's interval (default 2 s — the
   // daemon refreshes status at the same rate with the dashboard open). While
@@ -65,7 +63,8 @@ BarWidget {
     return n > 0 ? n : 2000
   }
 
-  readonly property string level: Model.level(root.statusData)
+  readonly property var current: Model.snapshot(root.statusData, root.nowS)
+  readonly property string level: root.current && root.current.ok ? Model.level(root.current) : "none"
   readonly property var barObj: root.bar
   readonly property color barBg: root.barObj && root.barObj.background.a > 0.05
     ? root.barObj.background : Commons.Color.background
@@ -80,41 +79,38 @@ BarWidget {
   // Typical-active hold: live.typicalDownMbps is null when the last minute
   // had too few active samples (idle link). Hold the last value for five
   // minutes so brief idle stretches don't blank the readout, then clear.
-  // nowS is refreshed by tick() so the hold's expiry binding re-evaluates.
-  // The hold is per dish: a different dish id clears it immediately.
+  // Only a new sample can move the expiry, never a repeat status read.
   property var typicalHold: null
-  property string holdDishID: ""
   property real nowS: 0
   readonly property real typicalHoldS: 300
 
   function noteTypical(parsed) {
-    if (!parsed) return // transient unreadable file: keep the current hold
-    var id = parsed.dish ? String(parsed.dish.id || "") : ""
-    if (id !== root.holdDishID) {
-      root.holdDishID = id
+    if (!parsed || !parsed.ok || !parsed.sampleTs) {
       root.typicalHold = null
+      return
     }
-    var live = parsed.live || null
-    var v = live ? live.typicalDownMbps : null
-    if (v !== null && v !== undefined) root.typicalHold = { v: v, ts: Date.now() / 1000 }
+    var hold = root.typicalHold
+    if (hold && (hold.watch !== parsed.watchId || hold.dish !== parsed.dish.id
+                 || hold.source !== root.source || hold.ts > parsed.sampleTs)) root.typicalHold = null
+    var v = Model.liveValues(parsed).typicalDownMbps
+    if (v != null) root.typicalHold = { v: v, ts: parsed.sampleTs, watch: parsed.watchId,
+                                       dish: parsed.dish.id, source: root.source }
   }
 
   readonly property string typicalText: {
-    if (!root.typicalHold) return ""
+    if (!root.current || !root.typicalHold || root.typicalHold.watch !== root.current.watchId
+        || root.typicalHold.dish !== root.current.dish.id || root.typicalHold.source !== root.source) return ""
     if (root.nowS - root.typicalHold.ts > root.typicalHoldS) return ""
-    return Model.fmtMbps(root.typicalHold.v)
+    const held = root.nowS - root.typicalHold.ts > 30 || root.typicalHold.ts !== root.current.sampleTs
+    return (held ? "~" : "") + Model.fmtMbps(root.typicalHold.v)
   }
 
   readonly property string value: {
-    if (!root.statusData || root.stale) return ""
-    var live = root.statusData.live || {}
+    if (!root.current || !root.current.ok) return ""
+    var live = Model.liveValues(root.current)
     var show = String(root.setting("show", "latency"))
     if (show === "down") return Model.fmtMbps(live.downMbps)
-    if (show === "typical") {
-      // Prefer a fresh value; fall back to the hold window.
-      const fresh = live.typicalDownMbps !== null && live.typicalDownMbps !== undefined
-      return fresh ? Model.fmtMbps(live.typicalDownMbps) : root.typicalText
-    }
+    if (show === "typical") return root.typicalText
     if (show === "icon") return ""
     return Model.fmtMs(live.latencyMs)
   }
@@ -127,14 +123,20 @@ BarWidget {
   readonly property string barText: root.vertical ? root.glyph : root.label
 
   function tick() {
+    root.refreshStatus()
+    root.pushHostSetting()
+  }
+
+  // Also used before measuring a new panel and confirming an action. These
+  // reads must never initiate a configuration write.
+  function refreshStatus() {
     var nowS = Date.now() / 1000
     var pick = Model.pickSource(root.source, root.readStatus, nowS, root.runtimeStateDir !== "")
     root.applyPick(pick)
+    root.nowS = nowS
     root.statusData = pick.status
     root.stale = Model.isStale(pick.status, nowS)
-    root.nowS = nowS
-    root.noteTypical(pick.status)
-    root.pushHostSetting()
+    root.noteTypical(root.current)
   }
 
   // The reader Model.pickSource decides over: one bounded read, of the file as
@@ -155,6 +157,9 @@ BarWidget {
   // it config.json, so the applied host is re-seeded from the new path.
   function applyPick(pick) {
     if (!pick.switched) return
+    hostDebounce.stop()
+    root.pendingHost = ""
+    root.typicalHold = null
     root.source = pick.source
     root.seedAppliedHost()
   }
@@ -386,7 +391,7 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.barText
-    tooltipText: root.statusData && !root.stale ? Model.summary(root.statusData) : "Starlink — NO_DATA"
+    tooltipText: Model.summary(root.current, root.nowS)
     horizontalMargin: 8.75
     onPressed: function(b) {
       if (b === Qt.LeftButton) root.togglePanel()

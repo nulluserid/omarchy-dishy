@@ -111,7 +111,6 @@ function adaptiveStatusColor(kind, bgR, bgG, bgB, accentSat) {
 var MAX_STATUS_CHARS = 65536   // status.json, ~1.5KB, parsed on every tick
 var MAX_HIST_CHARS = 786432    // hist.json, ~60KB on a real dish, ≈ 506KB at the conforming max
 var MAX_DAY_CHARS = 262144     // day-YYYYMMDD.json, 1440 minute records ≈ 110KB
-var MAX_EVENTS_CHARS = 600000  // events.jsonl, rotated at 512KB (CONTRACT.md); matches backend/persist.go maxReadEventBytes
 var MAX_CONFIG_CHARS = 4096    // config.json, a target and a dish id
 
 // The obstruction map's bound (hist.json `map`): at most MAX_MAP_DIM x
@@ -158,9 +157,144 @@ function num(v, fallback) {
 }
 
 function isStale(status, nowS) {
-  if (!status) return true
-  var ts = num(status.ts, 0)
-  return ts <= 0 || nowS - ts > 30
+  return !nonnegative(nowS) || !status || !Number.isSafeInteger(status.ts) || status.ts <= 0
+    || status.ts > nowS || nowS - status.ts > 30
+}
+
+function nonnegative(n) {
+  return typeof n === "number" && isFinite(n) && n >= 0
+}
+
+function token(s) {
+  return typeof s === "string" && /^[a-fA-F0-9]{1,128}$/.test(s)
+}
+
+function optionalText(s) {
+  return s == null || (typeof s === "string" && s.length <= 512 && !/[\r\n]/.test(s))
+}
+
+// History and usage advance one second per sequence number. The daemon
+// allows one RPC's jitter relative to the tick that started the request.
+function validCursor(ts, tick) {
+  return Number.isSafeInteger(ts) && ts >= 0 && ts <= tick + 3
+}
+
+// A failed poll can still describe this watch's saved counters and history,
+// but cannot establish live readings. A pending identity establishes neither.
+function snapshot(s, nowS) {
+  if (isStale(s, nowS) || s.pending !== false || !token(s.watchId)
+      || typeof s.ok !== "boolean" || typeof s.state !== "string" || !s.state || !optionalText(s.state)
+      || !optionalText(s.stateDetail) || !s.dish || typeof s.dish.id !== "string"
+      || !optionalText(s.dish.id) || !s.dish.id.trim() || !optionalText(s.dish.hw) || !optionalText(s.dish.sw)
+      || s.dish.dir !== dishDirName(s.dish.id)
+      || !Number.isSafeInteger(s.histRevision) || s.histRevision < 0
+      || !validCursor(s.sampleTs, s.ts)) return null
+  if (s.geo && !["ip", "org", "asn", "city", "region", "country"].every(
+      function(k) { return optionalText(s.geo[k]) })) return null
+  if (alertList(s).some(function(a) { return !a || !optionalText(a.id) || !optionalText(a.label) })) return null
+  return s
+}
+
+function liveValues(s) {
+  if (!s || !s.ok || !s.live) return {}
+  var l = s.live
+  return {
+    latencyMs: nonnegative(l.latencyMs) && l.latencyMs > 0 ? l.latencyMs : null,
+    downMbps: nonnegative(l.downMbps) ? l.downMbps : null,
+    upMbps: nonnegative(l.upMbps) ? l.upMbps : null,
+    powerW: nonnegative(l.powerW) && l.powerW > 0 ? l.powerW : null,
+    typicalDownMbps: nonnegative(l.typicalDownMbps) ? l.typicalDownMbps : null
+  }
+}
+
+function localDate(ts) {
+  var d = new Date(ts * 1000)
+  function pad(x) { return (x < 10 ? "0" : "") + x }
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
+}
+
+function midnight(ts) {
+  var d = new Date(ts * 1000)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000
+}
+
+function usageFor(s, nowS) {
+  var u = s && s.usage
+  if (!u || u.valid !== true || u.date !== localDate(nowS) || u.date !== localDate(s.ts)
+      || !Number.isSafeInteger(u.since) || u.since <= 0 || u.since > s.ts
+      || (u.through !== undefined && !validCursor(u.through, s.ts))
+      || !Number.isSafeInteger(u.observedS) || u.observedS < 0
+      || !Number.isSafeInteger(u.allTimeObservedS) || u.allTimeObservedS < u.observedS
+      || !nonnegative(u.downGB) || !nonnegative(u.upGB)
+      || !nonnegative(u.allTimeDownGB) || !nonnegative(u.allTimeUpGB)
+      || u.allTimeDownGB < u.downGB || u.allTimeUpGB < u.upGB) return null
+  // A local midnight sample can occupy the first slot of the new day.
+  var limit = u.through || s.ts
+  if (u.observedS > Math.max(0, limit - midnight(s.ts) + 1)
+      || u.allTimeObservedS > Math.max(0, limit - u.since + 1)) return null
+  return u
+}
+
+function usageText(u, all) {
+  if (!u || !(all ? u.allTimeObservedS : u.observedS)) return "—"
+  return "↓ " + fmtGB(all ? u.allTimeDownGB : u.downGB)
+    + " ↑ " + fmtGB(all ? u.allTimeUpGB : u.upGB)
+}
+
+function sampleLabel(ts, nowS) {
+  return ts > 0 ? "Sample " + agoText(ts, nowS) : "No history sample"
+}
+
+// Only the tail still in the dish's ring can arrive on the next poll.
+// Missing through uses the original v8 status-time estimate; explicit
+// zero means the cursor itself is unknown.
+function coverage(s, u, all) {
+  if (!s || !u) return null
+  var start = all ? u.since : midnight(s.ts)
+  var through = u.through === undefined ? s.ts : Math.min(s.ts, u.through)
+  var elapsed = Math.max(0, s.ts - start)
+  var measured = Math.min(elapsed, all ? u.allTimeObservedS : u.observedS)
+  // Today can begin before first activation. Reserve measured seconds
+  // first, including a sample at midnight, before budgeting pending time.
+  var countedFrom = Math.max(start, u.since)
+  var frozen = Number.isSafeInteger(u.frozenAt) && u.frozenAt <= s.ts ? u.frozenAt : 0
+  var pendingFrom = Math.max(countedFrom + measured, through, frozen, s.ts - 900)
+  var pending = Math.max(0, s.ts - pendingFrom)
+  return {
+    start: start, through: through, measured: measured,
+    unknown: through ? elapsed - measured - pending : null,
+    pending: through ? pending : null
+  }
+}
+
+function coverageLabel(s, u, all) {
+  var c = coverage(s, u, all)
+  if (!c) return ""
+  if (!c.through) return " · unknown"
+  if (c.unknown) return " · partial"
+  return c.pending ? " · pending" : ""
+}
+
+function coverageTip(s, u, all) {
+  var c = coverage(s, u, all)
+  if (!c) return "Usage unavailable"
+  var sample = Math.min(s.ts, s.sampleTs)
+  return usageText(u, all) + " · " + localDate(c.start) + " " + fmtClock(c.start, true) + " onward"
+    + "\nEstimated from one-second samples for all devices on this dish. Not a billing total."
+    + "\nMeasured: " + humanDur(c.measured)
+    + (c.through ? " · unknown: " + humanDur(c.unknown) + " · pending: " + humanDur(c.pending)
+      : " · gaps and pending time unknown")
+    + "\nUsage through: " + (c.through ? localDate(c.through) + " " + fmtClock(c.through, true) : "unknown")
+    + "\nLatest sample: " + (sample ? localDate(sample) + " " + fmtClock(sample, true) : "unknown")
+}
+
+function observedPct(pct, seconds) {
+  return nonnegative(seconds) && seconds > 0 && nonnegative(pct) && pct <= 100 ? fmtPct(pct, 1) : "—"
+}
+
+// Also safe for shell-owned labels whose text format we don't control.
+function plain(text) {
+  return String(text).replace(/</g, "‹").replace(/>/g, "›")
 }
 
 // True only on a positive off-network marker from the daemon (CONTRACT.md
@@ -238,7 +372,7 @@ function updateNotice(status) {
   if (!status) return ""
   var u = status.update || {}
   if (u.state === "REBOOT_REQUIRED") return "Update — reboot required"
-  if (u.state === "FETCHING" || u.state === "WRITING")
+  if ((u.state === "FETCHING" || u.state === "WRITING") && nonnegative(u.progressPct))
     return "Update — " + fmtPct(u.progressPct * 100, 0)
   if (u.state === "FAULTED") return "Update — faulted"
   var det = String(status.stateDetail || "")
@@ -280,10 +414,6 @@ function formatOutageCause(raw) {
     return titleCase(s.substring(0, idx)) + " (" + s.substring(idx + 2).toLowerCase()
   }
   return titleCase(s)
-}
-
-function isLeftNetworkCause(raw) {
-  return String(raw || "").toLowerCase().indexOf("left network") >= 0
 }
 
 function humanDur(s) {
@@ -341,15 +471,16 @@ function fmtPct(v, decimals) {
 function headerSegments(status) {
   var out = []
   if (!status) return out
+  if (!status.ok) return ["Unreachable"]
   var st = titleCase(status.state)
   if (st) out.push(st)
   var dish = status.dish
-  var up = dish ? num(dish.uptimeS) : null
+  var up = dish && nonnegative(dish.uptimeS) ? dish.uptimeS : null
   if (up !== null && up > 0) out.push("up " + humanDur(up))
   var gps = status.gps
-  var sats = gps && gps.valid ? num(gps.sats) : null
+  var sats = gps && gps.valid && nonnegative(gps.sats) ? gps.sats : null
   if (sats !== null && sats > 0) out.push("GPS " + sats + " sats")
-  var eth = dish ? num(dish.ethMbps) : null
+  var eth = dish && nonnegative(dish.ethMbps) ? dish.ethMbps : null
   if (eth !== null && eth > 0) out.push("eth " + fmtMbps(eth))
   return out
 }
@@ -363,19 +494,6 @@ function peak(values) {
     if (v !== null && (max === null || v > max)) max = v
   }
   return max
-}
-
-// Nearest-rank percentile over non-null entries; null when no data.
-function percentile(values, p) {
-  var vals = []
-  if (values) for (var i = 0; i < values.length; i++) {
-    var n = num(values[i])
-    if (n !== null) vals.push(n)
-  }
-  if (!vals.length) return null
-  vals.sort(function(a, b) { return a - b })
-  var idx = Math.min(vals.length - 1, Math.max(0, Math.ceil(p / 100 * vals.length) - 1))
-  return vals[idx]
 }
 
 // Average per pixel bucket of a series (newest last), null buckets preserved
@@ -449,27 +567,6 @@ function bucketAvgs(buckets) {
   return out
 }
 
-// Starlink's DishOutage.start_timestamp_ns uses the GPS epoch (1980-01-06 UTC,
-// trailing Unix time by 315,964,800 - 18 leap seconds = 315,964,782 s).
-// starlinkd currently divides by 1e9 without adding that offset, yielding
-// ~2016 timestamps. Convert GPS-epoch values to Unix seconds while staying
-// forwards-compatible if the daemon emits Unix seconds directly; return null
-// for implausible/uninitialized values.
-var GPS_TO_UNIX_S = 315964782
-var MIN_PLAUSIBLE_UNIX_S = 1609459200 // 2021-01-01T00:00:00Z
-
-function outageStartUnix(rawStart, nowS) {
-  var s = num(rawStart)
-  if (s === null || s <= 0) return null
-  var ceil = num(nowS)
-  if (ceil === null) ceil = Date.now() / 1000
-  ceil += 60
-  if (s > MIN_PLAUSIBLE_UNIX_S && s <= ceil) return s
-  var shifted = s + GPS_TO_UNIX_S
-  if (shifted > MIN_PLAUSIBLE_UNIX_S && shifted <= ceil) return shifted
-  return null
-}
-
 // Format local wall clock time for strip hover tooltips ("HH:mm" or "HH:mm:ss").
 function fmtClock(tsS, withSeconds) {
   var t = num(tsS)
@@ -480,13 +577,8 @@ function fmtClock(tsS, withSeconds) {
   return withSeconds ? base + ":" + pad2(d.getSeconds()) : base
 }
 
-// Per-bucket latency heat (in standard deviations above the window mean),
-// drop fraction, and outage overlap on fixed wall-clock buckets aligned to
-// endTs (matching clockBucketStats). liveNowS (optional) supplies the current
-// wall clock for ongoing outage durations even when endTs (h.ts) is frozen
-// during an RPC outage. Each cell holds { startTs, endTs, avg, max, z, drop,
-// outage, cause, outageDurS } or null when empty.
-function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, bucketS, liveNowS) {
+// Like the plot, anchor the strip at the last actual history sample.
+function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, bucketS) {
   var n = Array.isArray(latSeries) ? latSeries.length : 0
   if (!n) return []
   var stepS = num(intervalS, 1)
@@ -547,27 +639,20 @@ function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, buck
 
   if (Array.isArray(outages)) {
     var winStart = firstBucket * winS
-    var winEnd = (lastBucket + 1) * winS
-    var liveNow = num(liveNowS)
-    if (liveNow === null) liveNow = end
-    var parseCeil = Math.max(end, liveNow)
-    for (var oi = 0; oi < outages.length && oi < 20; oi++) {
+    var winEnd = end + stepS
+    for (var oi = 0; oi < outages.length && oi < 24; oi++) {
       var o = outages[oi]
-      if (!o || typeof o !== "object") continue
-      var oStart = outageStartUnix(o.start, parseCeil)
-      if (oStart === null) continue
-      var oDur = o.ongoing ? Math.max(1, Math.round(liveNow - oStart)) : Math.max(1, num(o.durS, 1))
-      var oEnd = oStart + oDur
+      var oStart = o.start, oEnd = o.end
       if (oEnd <= winStart || oStart >= winEnd) continue
-      var oCause = o.cause ? formatOutageCause(o.cause) : "Outage"
       var b0 = Math.max(0, Math.floor(oStart / winS) - firstBucket)
-      var b1 = Math.min(count - 1, Math.floor((oEnd - 0.001) / winS) - firstBucket)
+      var b1 = Math.min(count - 1, Math.ceil(oEnd / winS) - 1 - firstBucket)
       for (var ob = b0; ob <= b1; ob++) {
-        if (!acc[ob]) acc[ob] = { latSum: 0, latN: 0, latMax: null, dropSum: 0, dropN: 0, outage: true, cause: oCause, outageDurS: oDur }
-        else {
-          acc[ob].outage = true
-          if (!acc[ob].cause) { acc[ob].cause = oCause; acc[ob].outageDurS = oDur }
-        }
+        if (!acc[ob]) acc[ob] = { latN: 0, latMax: null, dropN: 0 }
+        var hit = acc[ob]
+        if (hit.outage || (hit.cause && o.local)) continue
+        hit.outage = !o.local
+        hit.cause = o.label
+        hit.outageDurS = o.durS
       }
     }
   }
@@ -575,7 +660,7 @@ function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, buck
   var out = []
   for (var j = 0; j < count; j++) {
     var bStartTs = (firstBucket + j) * winS
-    var bEndTs = bStartTs + winS
+    var bEndTs = Math.min(end + stepS, bStartTs + winS)
     var c = acc[j]
     if (!c) {
       out.push({ startTs: bStartTs, endTs: bEndTs, avg: null, max: null, z: null, drop: 0, outage: false, cause: "", outageDurS: 0 })
@@ -590,7 +675,7 @@ function clockLatencyHeat(latSeries, dropSeries, outages, endTs, intervalS, buck
       z: (c.latMax !== null && mean !== null) ? (c.latMax - mean) / sigma : null,
       drop: dropMean,
       outage: c.outage || dropMean >= 0.5,
-      cause: c.cause,
+      cause: dropMean >= 0.5 && !c.outage ? "" : c.cause,
       outageDurS: c.outageDurS
     })
   }
@@ -603,8 +688,9 @@ function latencyHeatTooltip(c) {
   var when = fmtClock(c.startTs, true)
   if (c.outage) {
     if (c.cause) return when + " · Outage: " + c.cause + " (" + humanDur(c.outageDurS) + ")"
-    return when + " · Outage / heavy drops (" + fmtPct(c.drop * 100, 0) + " loss)"
+    return when + " · Heavy drops (" + fmtPct(c.drop * 100, 0) + " loss)"
   }
+  if (c.cause) return when + " · " + c.cause + " (" + humanDur(c.outageDurS) + ")"
   if (c.drop > 0) {
     var extra = c.avg !== null ? " · avg " + Math.round(c.avg) + " ms" : ""
     return when + " · Packet drop (" + fmtPct(c.drop * 100, 0) + " loss)" + extra
@@ -644,39 +730,24 @@ function bucketSeries(values, buckets) {
   return out
 }
 
-// hist.json after parseBounded, or null when its shape is off: n an integer
-// in 1..900 (the daemon's ring is fixed at 900; CONTRACT.md: all five series
-// have exactly n entries), each of the five series an array of exactly n
-// entries that are null or finite numbers, intervalS a finite number > 0,
-// ts a finite number, and outages — absent or null when there are none —
-// at most 20 objects (the daemon emits the newest 20) whose start and durS,
-// when present, are finite numbers. The panel walks these on every 2 s
-// reload, so they must scale with the ring and the daemon's cap, never with
-// the file: a tampered hist.json degrades exactly like an unreadable one.
-function validHist(h) {
-  if (!h || typeof h !== "object") return null
+function matchesHist(h, s) {
+  return !!(h && s && s.sampleTs > 0 && s.histRevision > 0 && h.watchId === s.watchId
+    && h.histRevision === s.histRevision && h.ts === s.sampleTs)
+}
+
+// Only status supplies outages. Never use the history file as an event source.
+function validHist(h, s) {
+  if (!matchesHist(h, s) || h.intervalS !== 1) return null
   var n = h.n
   if (typeof n !== "number" || !isFinite(n) || Math.floor(n) !== n) return null
   if (n < 1 || n > 900) return null
-  if (typeof h.intervalS !== "number" || !isFinite(h.intervalS) || h.intervalS <= 0) return null
-  if (typeof h.ts !== "number" || !isFinite(h.ts)) return null
   var names = ["latencyMs", "downMbps", "upMbps", "powerW", "dropRate"]
   for (var i = 0; i < names.length; i++) {
     var series = h[names[i]]
     if (!Array.isArray(series) || series.length !== n) return null
     for (var j = 0; j < series.length; j++) {
       var v = series[j]
-      if (v !== null && (typeof v !== "number" || !isFinite(v))) return null
-    }
-  }
-  var outages = h.outages
-  if (outages !== undefined && outages !== null) {
-    if (!Array.isArray(outages) || outages.length > 20) return null
-    for (var k = 0; k < outages.length; k++) {
-      var o = outages[k]
-      if (!o || typeof o !== "object" || Array.isArray(o)) return null
-      if (o.start !== undefined && (typeof o.start !== "number" || !isFinite(o.start))) return null
-      if (o.durS !== undefined && (typeof o.durS !== "number" || !isFinite(o.durS))) return null
+      if (v !== null && (!nonnegative(v) || (names[i] === "dropRate" && v > 1))) return null
     }
   }
   return h
@@ -745,11 +816,11 @@ var DAY_MINUTES = 1440
 
 // A day file after parseBounded, or null when its shape is off: a plain
 // object whose minutes is an array of exactly DAY_MINUTES entries — each a
-// minute without data (null) or an object whose optional downTyp, n, and
+// minute without data (null) or an object whose optional ts, downTyp, n and
 // drop fields (when present and non-null) are finite numbers — and whose
 // date is expectedDate when one is given. The panel names the day it asks
 // for, so a file of another day is refused: name and content must agree.
-// Only downTyp, n, and drop are checked, as they are what the panel reads
+// Only ts, downTyp, n and drop are checked, as they are what the panel reads
 // from a day file. The panel walks the file on every 2 s reload, so it must
 // scale with the day and never with the file: a tampered one degrades
 // exactly like an unreadable one.
@@ -761,12 +832,13 @@ function validDay(doc, expectedDate) {
     var minute = m[i]
     if (minute === null || minute === undefined) continue
     if (!minute || typeof minute !== "object" || Array.isArray(minute)) return null
+    if (minute.ts != null && (!Number.isSafeInteger(minute.ts) || minute.ts < 0)) return null
     var v = minute.downTyp
-    if (v !== undefined && v !== null && (typeof v !== "number" || !isFinite(v))) return null
+    if (v != null && !nonnegative(v)) return null
     var n = minute.n
-    if (n !== undefined && n !== null && (typeof n !== "number" || !isFinite(n))) return null
+    if (n != null && (!Number.isSafeInteger(n) || n < 0)) return null
     var d = minute.drop
-    if (d !== undefined && d !== null && (typeof d !== "number" || !isFinite(d))) return null
+    if (d != null && (!nonnegative(d) || d > 1)) return null
   }
   if (typeof expectedDate === "string" && expectedDate !== "" && doc.date !== expectedDate) return null
   return doc
@@ -782,33 +854,44 @@ function dateOffset(base, days) {
   return d
 }
 
-// The last 24 hours of typical downlink as the panel plots it: exactly
-// DAY_MINUTES entries with "now" at the right end — the day before's
-// minutes curMinute + 1 … 1439, then the current day's 0 … curMinute —
-// each the minute's downTyp when num() gives a finite number above zero,
-// and null otherwise: a minute without data, one not in its file yet, a
-// day file that is missing. curMinute is floored and clamped into the
-// day (it goes through num(): a numeric string or boolean is converted,
-// anything that is not a finite number reads as 0), and a day that is
-// missing or has no minutes array reads as no data at all, so the result
-// is DAY_MINUTES entries for every input. "Now" always sits at the right
-// edge: the plot does not blank at local midnight, the window slides.
-function rolling24h(prevDay, todayDay, curMinute) {
-  var last = Math.min(DAY_MINUTES - 1, Math.max(0, Math.floor(num(curMinute, 0))))
-  var prev = prevDay && Array.isArray(prevDay.minutes) ? prevDay.minutes : []
-  var today = todayDay && Array.isArray(todayDay.minutes) ? todayDay.minutes : []
-  var out = []
-  for (var i = last + 1; i < DAY_MINUTES; i++) out.push(minuteTyp(prev[i]))
-  for (var j = 0; j <= last; j++) out.push(minuteTyp(today[j]))
-  return out
+// Walk elapsed minutes, just like dayOutageBins. Day files are indexed in
+// local clock minutes. A stamped slot belongs to exactly one elapsed minute.
+// For legacy records leave both occurrences of a repeated clock minute blank,
+// even when only one is visible. Offsets need not differ by a whole hour.
+function rolling24h(prevDay, todayDay, nowS, olderDay) {
+  var days = {}
+  for (var day of [olderDay, prevDay, todayDay]) {
+    if (day) days[day.date] = day.minutes
+  }
+  var last = Math.floor(nowS / 60)
+  var first = last - DAY_MINUTES + 1
+  var before = new Date((first - DAY_MINUTES) * 60000).getTimezoneOffset()
+  var after = new Date((last + DAY_MINUTES) * 60000).getTimezoneOffset()
+  var values = [], drops = [], samples = 0
+  var date = "", minutes = null
+  for (var i = first; i <= last; i++) {
+    var time = new Date(i * 60000)
+    var slot = time.getHours() * 60 + time.getMinutes()
+    if (i === first || time.getDate() !== date) {
+      date = time.getDate()
+      minutes = days[localDate(i * 60)]
+    }
+    var m = minutes && minutes[slot]
+    if (m && m.ts > 0) {
+      if (m.ts !== i * 60) m = null
+    } else if (m && after > before) {
+      var offset = time.getTimezoneOffset()
+      var other = offset === before ? after : before
+      if (new Date((i + other - offset) * 60000).getTimezoneOffset() === other) m = null
+    }
+    var sampled = m && m.n > 0 && m.n <= 60
+    values.push(sampled && m.downTyp > 0 ? m.downTyp : null)
+    drops.push(sampled ? m.drop || 0 : -1)
+    if (sampled) samples += m.n
+  }
+  return { values: values, drops: drops, samples: samples }
 }
 
-// A minute record's typical downlink, or null — the gap — without a
-// record or without a usable value in it.
-function minuteTyp(minute) {
-  var n = minute ? num(minute.downTyp) : null
-  return n !== null && n > 0 ? n : null
-}
 
 // The average and the peak of a series, over the entries that are finite
 // numbers, in one pass — the summary the Last 24h header gives its
@@ -837,33 +920,6 @@ function fmtDaySummary(stats) {
   if (avg !== null) parts.push("avg " + mbpsText(avg))
   if (peak !== null) parts.push("peak " + mbpsText(peak))
   return parts.join(" · ") + " Mbps"
-}
-
-// Trailing 24 h per-minute link health aligned 1:1 with rolling24h():
-//   -1     = no samples recorded for that minute (n == 0: reboot, sleep, off-network)
-//    0     = online with zero drops
-//    0..1  = online with mean drop fraction > 0
-function rolling24hDrops(prevDay, today, curMinute) {
-  var prev = prevDay && Array.isArray(prevDay.minutes) ? prevDay.minutes : []
-  var curr = today && Array.isArray(today.minutes) ? today.minutes : []
-  var cur = Math.min(Math.max(0, Math.floor(num(curMinute, 0))), DAY_MINUTES - 1)
-  var out = []
-  var i, m, n, v
-  for (i = cur + 1; i < DAY_MINUTES; i++) {
-    m = i < prev.length ? prev[i] : null
-    n = m && typeof m === "object" && !Array.isArray(m) ? num(m.n, 0) : 0
-    if (n <= 0) { out.push(-1); continue }
-    v = num(m.drop)
-    out.push(v !== null && v > 0 ? Math.min(1, v) : 0)
-  }
-  for (i = 0; i <= cur; i++) {
-    m = i < curr.length ? curr[i] : null
-    n = m && typeof m === "object" && !Array.isArray(m) ? num(m.n, 0) : 0
-    if (n <= 0) { out.push(-1); continue }
-    v = num(m.drop)
-    out.push(v !== null && v > 0 ? Math.min(1, v) : 0)
-  }
-  return out
 }
 
 // Aggregate the trailing 24 h series into fixed buckets for the envelope plot.
@@ -908,206 +964,34 @@ function bucketDaySeries(values, dayDrops, buckets) {
   return out
 }
 
-// Parse recent daemon-recorded outage events (outage_end + any open trailing
-// outage_start) from events.jsonl within the last windowS seconds (default 24h),
-// and annotate outages that coincide with `install_pending` clearing (software
-// update reboot) or a `BOOTING` state transition (reboot).
-// Unmatched outage_start entries (e.g. daemon restarted mid-outage, losing its
-// in-memory openOutage) are reconciled against newer recovery events
-// (state_change -> ONLINE or dish_switch) or a monotonic recovery watermark
-// (recoveredTs: Unix seconds of proven ONLINE state, or boolean for callers
-// passing isOnlineNow) so recovered links never produce ghost ongoing outages
-// over healthy time — and a later missed poll cannot revive an old start.
-// Walks backwards from the end of the file with bounded line/size caps so even
-// a full 512 KB log stays O(recent lines) on the GUI thread.
-function parseRecentEventOutages(text, nowS, windowS, recoveredTs) {
-  if (!text) return []
-  var raw = String(text)
-  if (raw.length > MAX_EVENTS_CHARS) return []
-  var now = num(nowS, Math.floor(Date.now() / 1000))
-  var recTs = typeof recoveredTs === "boolean"
-    ? (recoveredTs ? now : 0)
-    : num(recoveredTs, 0)
-  if (recTs < 0) recTs = 0
-  var win = Math.max(60, num(windowS, DAY_MINUTES * 60))
-  var cutoff = now - win
-  var scanCutoff = cutoff - 600
+// v8 has already merged observations, normalized epochs and closed gaps.
+// Never grow an ongoing interval from the UI clock, even on a failed poll.
+function recentOutages(rows, nowS) {
+  if (!Array.isArray(rows) || rows.length > 24) return []
   var out = []
-  var updateClearedTs = []
-  var bootingTs = []
-  var latestEndTs = -1
-  var nextRecoveryTs = null
-  var scanned = 0
-  var pos = raw.length
-  while (pos > 0 && scanned < 512 && out.length < 32) {
-    var nl = raw.lastIndexOf("\n", pos - 1)
-    var line = raw.substring(nl + 1, pos).trim()
-    pos = nl
-    if (!line) continue
-    scanned++
-    var ev = parse(line)
-    if (!ev) continue
-    var ts = num(ev.ts)
-    if (ts === null || ts <= 0) continue
-    if (ts < scanCutoff) break
-    if (ev.type === "alert_cleared" && ev.id === "install_pending") {
-      updateClearedTs.push(ts)
-    } else if (ev.type === "state_change") {
-      if (ev.to === "BOOTING" || ev.from === "BOOTING") bootingTs.push(ts)
-      if (ev.to === "ONLINE") nextRecoveryTs = ts
-    } else if (ev.type === "dish_switch") {
-      nextRecoveryTs = ts
-    } else if (ev.type === "outage_end") {
-      var dur = Math.max(1, num(ev.durS, 1))
-      var start = ts - dur
-      if (ts > latestEndTs) latestEndTs = ts
-      if (ts < cutoff) continue
-      var cause = String(ev.cause || "OFFLINE")
-      out.push({
-        start: start,
-        end: ts,
-        durS: dur,
-        cause: cause,
-        label: formatOutageCause(cause),
-        leftNetwork: isLeftNetworkCause(cause),
-        softwareUpdate: false,
-        reboot: false,
-        ongoing: false,
-        source: "daemon"
-      })
-    } else if (ev.type === "outage_start") {
-      if (ts < cutoff) continue
-      // Include a trailing outage_start only if no newer outage_end closed it.
-      if (latestEndTs < ts) {
-        var openCause = String(ev.cause || "OFFLINE")
-        if (nextRecoveryTs !== null && nextRecoveryTs >= ts) {
-          var recDur = Math.max(1, Math.round(nextRecoveryTs - ts))
-          out.push({
-            start: ts,
-            end: nextRecoveryTs,
-            durS: recDur,
-            cause: openCause,
-            label: formatOutageCause(openCause),
-            leftNetwork: isLeftNetworkCause(openCause),
-            softwareUpdate: false,
-            reboot: false,
-            ongoing: false,
-            source: "daemon"
-          })
-        } else if (recTs < ts) {
-          var openDur = Math.max(1, Math.round(now - ts))
-          out.push({
-            start: ts,
-            end: Math.max(ts + 1, now),
-            durS: openDur,
-            cause: openCause,
-            label: formatOutageCause(openCause),
-            leftNetwork: isLeftNetworkCause(openCause),
-            softwareUpdate: false,
-            reboot: false,
-            ongoing: true,
-            source: "daemon"
-          })
-        }
-        latestEndTs = ts
-      }
-    }
-  }
-
-  for (var k = 0; k < out.length; k++) {
-    var item = out[k]
-    if (item.leftNetwork) continue
-    var hasUpdate = false
-    for (var u = 0; u < updateClearedTs.length; u++) {
-      if (updateClearedTs[u] >= item.start - 5 && updateClearedTs[u] <= item.end + 5) {
-        hasUpdate = true
-        break
-      }
-    }
-    var hasBoot = false
-    for (var b = 0; b < bootingTs.length; b++) {
-      if (bootingTs[b] >= item.start - 5 && bootingTs[b] <= item.end + 5) {
-        hasBoot = true
-        break
-      }
-    }
-    if (hasUpdate) {
-      item.softwareUpdate = true
-      if (item.label.indexOf("(") < 0) item.label = item.label + " (software update)"
-    } else if (hasBoot) {
-      item.reboot = true
-      if (item.cause.toUpperCase() === "OFFLINE" && item.label.indexOf("(") < 0)
-        item.label = item.label + " (reboot)"
-    }
+  for (var i = 0; i < rows.length; i++) {
+    var o = rows[i]
+    if (!o || (o.source !== "dish" && o.source !== "daemon")
+        || !nonnegative(o.start) || !nonnegative(o.end) || !nonnegative(o.durS)
+        || o.start > nowS || o.end > nowS || o.end <= nowS - 86400
+        || o.end < o.start || o.durS > o.end - o.start + 1
+        || typeof o.cause !== "string" || o.cause.length > 128
+        || ["ongoing", "leftNetwork", "dishSwitched", "softwareUpdate", "reboot"].some(
+          function(k) { return o[k] !== undefined && typeof o[k] !== "boolean" })) continue
+    var local = o.source === "daemon" || o.leftNetwork === true || o.dishSwitched === true
+    var cause = o.dishSwitched ? "Dish switched" : o.leftNetwork ? "Left network"
+      : local ? "Unreachable" : formatOutageCause(o.cause)
+    if (o.softwareUpdate) cause += " (software update)"
+    else if (o.reboot) cause += " (reboot)"
+    out.push({
+      start: o.start, end: o.end, durS: o.durS, ongoing: !!o.ongoing,
+      label: (local ? "Local: " : "Dish: ") + cause.replace(/\s+/g, " "),
+      local: local, source: o.source
+    })
   }
   return out
 }
 
-// Merge dish-reported outages (hist.json, GPS-epoch normalized) with daemon
-// events (events.jsonl, last 24h), deduplicating overlapping events in favor of
-// the dish's more specific cause. Sorted newest first.
-function mergeOutages(dishOutages, eventOutages, nowS) {
-  var now = num(nowS, Math.floor(Date.now() / 1000))
-  var merged = []
-  if (Array.isArray(dishOutages)) {
-    for (var i = 0; i < dishOutages.length && i < 20; i++) {
-      var o = dishOutages[i]
-      if (!o || typeof o !== "object") continue
-      var s = outageStartUnix(o.start, now)
-      if (s === null) continue
-      var dur = Math.max(1, num(o.durS, 1))
-      var cause = String(o.cause || "")
-      merged.push({
-        start: s,
-        end: s + dur,
-        durS: dur,
-        cause: cause,
-        label: formatOutageCause(cause),
-        leftNetwork: isLeftNetworkCause(cause),
-        ongoing: false,
-        source: "dish"
-      })
-    }
-  }
-  if (Array.isArray(eventOutages)) {
-    for (var j = 0; j < eventOutages.length && j < 32; j++) {
-      var ev = eventOutages[j]
-      if (!ev || typeof ev !== "object") continue
-      var es = num(ev.start)
-      var ee = num(ev.end)
-      if (es === null || ee === null) continue
-      var dup = false
-      for (var k = 0; k < merged.length; k++) {
-        if (es <= merged[k].end + 15 && ee >= merged[k].start - 15) {
-          if (ev.softwareUpdate && merged[k].label.indexOf("(") < 0)
-            merged[k].label = merged[k].label + " (software update)"
-          dup = true
-          break
-        }
-      }
-      if (!dup) {
-        merged.push({
-          start: es,
-          end: ee,
-          durS: Math.max(1, num(ev.durS, ee - es)),
-          cause: String(ev.cause || "OFFLINE"),
-          label: ev.label || formatOutageCause(ev.cause || "OFFLINE"),
-          leftNetwork: !!(ev.leftNetwork || isLeftNetworkCause(ev.cause)),
-          ongoing: !!ev.ongoing,
-          source: "daemon"
-        })
-      }
-    }
-  }
-  merged.sort(function(a, b) { return b.start - a.start })
-  return merged.slice(0, 24)
-}
-
-// True when two mergeOutages() lists contain the same entries in order.
-// Used by Panel.qml to avoid replacing root.recentOutages (and tearing down
-// Repeater delegates / hover state) on unchanged 2 s ticks. For ongoing
-// outages, elapsed time is computed live from the panel clock so end/durS
-// differences alone do not replace the model.
 function sameOutages(a, b) {
   if (!a || !b) return !a && !b
   if (a.length !== b.length) return false
@@ -1117,14 +1001,9 @@ function sameOutages(a, b) {
       if (x !== y) return false
       continue
     }
-    var xOngoing = !!x.ongoing
-    var yOngoing = !!y.ongoing
     if (x.start !== y.start || x.label !== y.label
-        || !!x.leftNetwork !== !!y.leftNetwork
-        || xOngoing !== yOngoing || x.source !== y.source) {
-      return false
-    }
-    if (!xOngoing && (x.end !== y.end || x.durS !== y.durS)) {
+        || x.ongoing !== y.ongoing || x.source !== y.source
+        || x.end !== y.end || x.durS !== y.durS) {
       return false
     }
   }
@@ -1135,7 +1014,7 @@ function sameOutages(a, b) {
 // 1:1 with bucketDaySeries():
 //   state 0 = online & healthy (including idle minutes with samples recorded)
 //   state 1 = no data (>= 50% of minutes had n == 0, or daemon left-network event)
-//   state 2 = confirmed outage (plausible dish/daemon outage OR any minute drop >= 5%)
+//   state 2 = confirmed dish outage OR any minute drop >= 5%
 function dayOutageBins(dayDrops, outages, nowS, buckets) {
   var count = Math.max(1, Math.min(512, Math.floor(num(buckets, 96))))
   var now = num(nowS)
@@ -1146,7 +1025,7 @@ function dayOutageBins(dayDrops, outages, nowS, buckets) {
   var out = []
   for (var k = 0; k < count; k++) {
     out.push({
-      state: 0,
+      state: dayDrops && dayDrops.length ? 0 : 1,
       startTs: winStart !== null ? winStart + k * bucketDurS : null,
       endTs: winStart !== null ? winStart + (k + 1) * bucketDurS : null,
       missingMins: 0,
@@ -1179,29 +1058,18 @@ function dayOutageBins(dayDrops, outages, nowS, buckets) {
   }
 
   if (winStart !== null && Array.isArray(outages)) {
-    for (var oi = 0; oi < outages.length && oi < 40; oi++) {
+    for (var oi = 0; oi < outages.length && oi < 24; oi++) {
       var o = outages[oi]
-      if (!o || typeof o !== "object") continue
-      var oStart = outageStartUnix(o.start, now)
-      if (oStart === null) continue
-      var oDur = o.ongoing ? Math.max(1, Math.round(now - oStart)) : Math.max(1, num(o.durS, 1))
-      var oEnd = oStart + oDur
+      var oStart = o.start, oEnd = o.end
       if (oEnd <= winStart || oStart >= winEnd) continue
-      var oCause = o.label || (o.cause ? formatOutageCause(o.cause) : "Outage")
-      var leftNet = !!(o.leftNetwork || isLeftNetworkCause(o.cause))
       var b0 = Math.max(0, Math.floor((oStart - winStart) / bucketDurS))
-      var b1 = Math.min(count - 1, Math.floor((oEnd - 0.001 - winStart) / bucketDurS))
+      var b1 = Math.min(count - 1, Math.ceil((oEnd - winStart) / bucketDurS) - 1)
       for (var ob = b0; ob <= b1; ob++) {
-        if (leftNet) {
-          if (out[ob].state === 0) out[ob].state = 1
-          if (out[ob].state === 1 && !out[ob].cause) {
-            out[ob].cause = oCause
-            out[ob].outageDurS = oDur
-          }
-        } else {
-          out[ob].state = 2
-          if (!out[ob].cause) { out[ob].cause = oCause; out[ob].outageDurS = oDur }
-        }
+        var bin = out[ob]
+        if ((bin.state === 2 && (bin.cause || o.local)) || (o.local && bin.cause)) continue
+        bin.state = o.local ? 1 : 2
+        bin.cause = o.label
+        bin.outageDurS = o.durS
       }
     }
   }
@@ -1218,11 +1086,9 @@ function dayOutageTooltip(b) {
     : ""
   if (b.state === 2) {
     if (b.cause) return range + "Outage: " + b.cause + " (" + humanDur(b.outageDurS) + ")"
-    return range + "Outage / drops (peak " + fmtPct(b.maxDrop * 100, 0) + " loss)"
+    return range + "Drops (peak " + fmtPct(b.maxDrop * 100, 0) + " loss)"
   }
   if (b.cause) {
-    if (b.missingMins > 0)
-      return range + b.cause + " (" + b.missingMins + "/" + b.totalMins + "m no data)"
     return range + b.cause + " (" + humanDur(b.outageDurS) + ")"
   }
   return range + "No data (" + b.missingMins + "/" + b.totalMins + "m — off Starlink, sleep, or reboot)"
@@ -1249,33 +1115,11 @@ function geoPlace(geo) {
   return out.length ? out.join(", ") : null
 }
 
-// Fallback partition directory for a dish id — for status.json without
-// `dish.dir`, i.e. older daemons (see dishDir). A re-implementation of
-// starlinkd's dishDirName (backend/dish.go): lowercase, [a-z0-9._-] only
-// (anything else becomes "-"), capped at 64 chars, "."/".."/"" mapped to
-// "unknown" so a hostile id cannot escape the dishes/ directory. It counts
-// UTF-16 units where Go counts runes, so a non-ASCII id can name a
-// partition the daemon never wrote — which is why the daemon's own name is
-// preferred.
+// Mirror backend/dish.go for the identity check before opening day files.
 function dishDirName(id) {
-  var s = String(id || "").toLowerCase().replace(/[^a-z0-9._-]/g, "-").substring(0, 64)
+  var s = String(id || "").toLowerCase().replace(/[^a-z0-9._-]/gu, "-").substring(0, 64)
   if (s === "" || s === "." || s === "..") return "unknown"
   return s
-}
-
-// Partition directory of the dish a status.json describes (CONTRACT.md v4:
-// dishes/<dir>/ under the state dir); "" when no dish is known. The
-// daemon's own `dish.dir` is used when it is a sane name: it is the
-// partition the daemon is ACTUALLY writing, which during an identity switch
-// is the current dish's, not the pending id's. Older daemons do not publish
-// it, and only then does the sanitized id stand in (dishDirName).
-function dishDir(status) {
-  var dish = status && status.dish ? status.dish : null
-  var dir = dish ? dish.dir : null
-  var id = dish ? String(dish.id || "") : ""
-  var fallback = id !== "" ? dishDirName(id) : ""
-  if (typeof dir !== "string" || !/^[a-z0-9._-]{1,64}$/.test(dir)) return fallback
-  return dir === "." || dir === ".." ? fallback : dir
 }
 
 // The daemon's state dir — mirror of its XDG_STATE_HOME handling: a set
@@ -1335,11 +1179,12 @@ function pickSource(current, read, nowS, hasRuntime) {
 // to MAX_ROW_LABELS alerts, "+N more" for the rest, and the update notice —
 // and only then the live numbers, so trouble is read before the line runs
 // long. One line without wrapping: the bar draws it as a single Text.
-function summary(status) {
+function summary(status, nowS) {
   if (!status) return "Starlink — waiting for starlinkd"
+  if (!status.ok) return "Starlink — unreachable"
   var st = String(status.state || "NO_DATA")
   if (st === "NO_DATA" || st === "") return "Starlink — waiting for starlinkd"
-  var live = status.live || {}
+  var live = liveValues(status)
   var parts = [titleCase(st)]
   var alerts = allAlertLabels(status)
   for (var i = 0; i < alerts.length && i < MAX_ROW_LABELS; i++) parts.push("⚠ " + alerts[i])
@@ -1352,6 +1197,6 @@ function summary(status) {
   // Power only when the dish meters it: an unmetered one has no reading
   // (v1.8.0 omits it; a v1.7.0 daemon wrote 0), and that is no "0.0 W".
   var pw = num(live.powerW)
-  if (pw !== null && pw > 0) parts.push(fmtW(pw))
-  return parts.join("  ·  ")
+  if (pw !== null && pw > 0 && status.sampleTs && nowS - status.sampleTs <= 30) parts.push(fmtW(pw))
+  return plain(parts.join("  ·  "))
 }

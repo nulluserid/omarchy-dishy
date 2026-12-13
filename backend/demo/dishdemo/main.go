@@ -30,6 +30,8 @@ func main() {
 	geoListen := flag.String("geo-listen", "127.0.0.1:9211", "egress HTTP host:port, a numeric loopback address only")
 	scenario := flag.String("scenario", "clean", "clean | busy | trouble")
 	seed := flag.String("seed", "", "write a populated starlinkd state directory here, then exit")
+	legacy := flag.Bool("legacy-seed", false, "seed a pre-correction daily.json and unscoped event log (requires -seed)")
+	anchor := flag.Int64("anchor", time.Now().Unix(), "scenario start in Unix seconds; share between seed and server")
 	verbose := flag.Bool("v", false, "log every request to stderr")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -38,13 +40,17 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	now := time.Unix(*anchor, 0)
 	if *seed != "" {
-		if err := runSeed(*seed, *scenario, grpcAddr); err != nil {
+		if err := runSeed(*seed, *scenario, grpcAddr, now, *legacy); err != nil {
 			fail(err)
 		}
 		return
 	}
-	d, err := newFakeDish(*scenario, time.Now())
+	if *legacy {
+		fail(fmt.Errorf("-legacy-seed requires -seed"))
+	}
+	d, err := newFakeDish(*scenario, now)
 	if err != nil {
 		fail(err)
 	}

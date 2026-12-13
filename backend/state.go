@@ -32,9 +32,7 @@ const (
 	panelLease      = 90 * time.Second // dashboard-open lease; QML heartbeats every 60s
 	starlinkASN     = "AS14593"
 
-	// Single-tick booking cap: timers freeze across suspend/resume, and the
-	// first tick after waking carries a huge dt — book at most this (2 idle
-	// ticks + tick time), never the sleep.
+	// A longer interval is a gap, not an observation.
 	maxBookedDt = 30 * time.Second
 	// Freshness cap for dish-reported outage announcements: announce starts
 	// at most this old (covers the 60 s idle-skim gap plus slack); older
@@ -121,27 +119,39 @@ type liveStats struct {
 }
 
 type lat5mStats struct {
-	P50  float64 `json:"p50"`
-	P95  float64 `json:"p95"`
-	Mean float64 `json:"mean"`
+	Samples int     `json:"samples"`
+	P50     float64 `json:"p50"`
+	P95     float64 `json:"p95"`
+	Mean    float64 `json:"mean"`
 }
 
 type drop15Stats struct {
+	Samples      int     `json:"samples"`
 	Ratio        float64 `json:"ratio"`
 	TotalOutageS int64   `json:"totalOutageS"`
 	Count15m     int64   `json:"count15m"`
 }
 
 type usageStats struct {
-	DownGB        float64 `json:"downGB"`
-	UpGB          float64 `json:"upGB"`
-	AllTimeDownGB float64 `json:"allTimeDownGB"`
-	AllTimeUpGB   float64 `json:"allTimeUpGB"`
+	Date             string  `json:"date"`
+	Since            int64   `json:"since"`
+	Through          int64   `json:"through"`            // cursor time, not the last status poll
+	FrozenAt         int64   `json:"frozenAt,omitempty"` // last confirmation of an unchanged cursor
+	ObservedS        int64   `json:"observedS"`
+	AllTimeObservedS int64   `json:"allTimeObservedS"`
+	ResetGuard       string  `json:"resetGuard,omitempty"`
+	Valid            bool    `json:"valid"`
+	DownGB           float64 `json:"downGB"`
+	UpGB             float64 `json:"upGB"`
+	AllTimeDownGB    float64 `json:"allTimeDownGB"`
+	AllTimeUpGB      float64 `json:"allTimeUpGB"`
 }
 
 type availStats struct {
-	TodayPct   float64 `json:"todayPct"`
-	SessionPct float64 `json:"sessionPct"`
+	TodayPct   *float64 `json:"todayPct"`
+	SessionPct *float64 `json:"sessionPct"`
+	TodayS     float64  `json:"todayS"`
+	SessionS   float64  `json:"sessionS"`
 }
 
 type obsStats struct {
@@ -183,13 +193,19 @@ type geoInfo struct {
 }
 
 type statusFile struct {
+	WatchID      string   `json:"watchId"`
+	Pending      bool     `json:"pending"`
+	HistRevision uint64   `json:"histRevision"`
+	Outages      []outage `json:"outages"`
+
 	Ts          int64       `json:"ts"`
+	SampleTs    int64       `json:"sampleTs"`
 	Ok          bool        `json:"ok"`
 	Error       string      `json:"error"`
 	Dish        dishInfo    `json:"dish"`
 	State       string      `json:"state"`
 	StateDetail string      `json:"stateDetail"`
-	Live        liveStats   `json:"live"`
+	Live        *liveStats  `json:"live"`
 	Lat5m       lat5mStats  `json:"lat5m"`
 	Drop15m     drop15Stats `json:"drop15m"`
 	Usage       usageStats  `json:"usage"`
@@ -205,9 +221,16 @@ type statusFile struct {
 // ---- hist.json ----
 
 type outage struct {
-	Cause string `json:"cause"`
-	Start int64  `json:"start"`
-	DurS  int64  `json:"durS"`
+	Cause          string  `json:"cause"`
+	Source         string  `json:"source"`
+	Start          float64 `json:"start"`
+	End            float64 `json:"end"`
+	DurS           float64 `json:"durS"`
+	Ongoing        bool    `json:"ongoing"`
+	LeftNetwork    bool    `json:"leftNetwork"`
+	DishSwitched   bool    `json:"dishSwitched"`
+	SoftwareUpdate bool    `json:"softwareUpdate"`
+	Reboot         bool    `json:"reboot"`
 }
 
 type obsMap struct {
@@ -218,6 +241,9 @@ type obsMap struct {
 }
 
 type histFile struct {
+	WatchID      string `json:"watchId"`
+	HistRevision uint64 `json:"histRevision"`
+
 	Ts        int64      `json:"ts"`
 	N         int        `json:"n"`
 	IntervalS int        `json:"intervalS"`
@@ -233,17 +259,26 @@ type histFile struct {
 // ---- daily.json ----
 
 type dailyAllTime struct {
-	DownBytes int64 `json:"downBytes"`
-	UpBytes   int64 `json:"upBytes"`
+	DownBytes int64      `json:"downBytes"`
+	UpBytes   int64      `json:"upBytes"`
+	ObservedS int64      `json:"observedS,omitempty"`
+	Carry     usageCarry `json:"carry,omitzero"`
 }
 
 type dailyFile struct {
-	Date      string `json:"date"`
-	DownBytes int64  `json:"downBytes"`
-	UpBytes   int64  `json:"upBytes"`
-	OnlineS   int64  `json:"onlineS"`
-	TotalS    int64  `json:"totalS"`
-	Outages   int64  `json:"outages"`
+	Version     int             `json:"version,omitempty"`
+	Since       int64           `json:"since,omitempty"`
+	Cutoff      int64           `json:"cutoff,omitempty"` // exclusive watch boundary, independent of reset
+	Checkpoint  usageCheckpoint `json:"checkpoint,omitzero"`
+	Uncorrected *legacyUsage    `json:"uncorrected,omitempty"`
+	ObservedS   int64           `json:"observedS,omitempty"`
+	Carry       usageCarry      `json:"carry,omitzero"`
+	Date        string          `json:"date"`
+	DownBytes   int64           `json:"downBytes"`
+	UpBytes     int64           `json:"upBytes"`
+	OnlineS     float64         `json:"onlineS"`
+	TotalS      float64         `json:"totalS"`
+	Outages     int64           `json:"outages"`
 	// LastSeen is the unix s of the last identity-verified good tick for
 	// this dish (goodTick only — fail ticks never refresh it). It is the
 	// retention-sweep evidence for "connected" (CONTRACT.md): file mtime
@@ -272,20 +307,24 @@ type daemon struct {
 	cfg    config
 	client api.DeviceClient
 
-	arrays      [arrayCount][]*float64 // ring buffers, oldest first, null = no data
-	sampled     bool                   // ever ingested a history response
-	prevCur     uint64                 // history cursor of last ingest
-	haveUptime  bool
-	lastUptime  uint64
-	lastNewest  int       // global ring index of the newest consumed sample
-	startWall   time.Time // daemon start; usage counts only later samples
-	lastPowerW  float64   // newest powerIn sample
-	lastOutages []outage  // dish-reported outages, last history
-	hasHist     bool
+	arrays       [arrayCount][]*float64 // wire slots, unrounded, nil = no data
+	sampled      bool                   // ever ingested a history response
+	prevCur      uint64                 // history cursor of last ingest
+	haveUptime   bool
+	lastUptime   uint64
+	lastHistBoot int32     // status boot count at the last history response
+	baselineAt   time.Time // receipt of an ambiguous reset, until the first credible delta
+	lastNewest   int       // slot of the newest consumed second
+	lastPowerW   float64   // newest powerIn sample
+	hasHist      bool
 
 	daily          dailyFile
-	sessionS       int64 // wall seconds since daemon start, link-gated
-	sessionOnlineS int64
+	dailyDirty     bool // failed write: retry this checkpoint before leaving its partition
+	resetGuard     string
+	resetCh        chan resetRequest
+	sessionS       float64 // eligible elapsed seconds in this watch
+	sessionOnlineS float64
+	observedAt     time.Time
 
 	prevState  string
 	prevAlerts map[string]bool
@@ -302,7 +341,8 @@ type daemon struct {
 
 	openOutage         *outageTrack
 	failed             int
-	maxDishOutageStart int64
+	maxDishOutageStart int64 // Unix nanoseconds
+	recent             recentOutages
 
 	mapData *obsMap
 	lastMap time.Time
@@ -323,8 +363,10 @@ type daemon struct {
 	lastDishOK           bool     // outcome of the most recent GetStatus
 	geo                  geoInfo  // last egress lookup; Ts=0 until the first call
 	geoFetching          bool     // an egress lookup is in flight
-	geoBump              bool     // dashboard (re)opened: refresh geo if older than transition interval
-	lastGeoFailUnix      int64    // unix s of the last failed lookup; failure-backoff anchor (0 = none)
+	discardGeo           bool     // lookup started on an earlier route/target
+	lastGeoLaunch        time.Time
+	geoBump              bool  // dashboard (re)opened: refresh geo if older than transition interval
+	lastGeoFailUnix      int64 // unix s of the last failed lookup; failure-backoff anchor (0 = none)
 	geoCh                chan geoInfo
 	lastRoute            string // default-route fingerprint, "" = no default route
 	lastRouteKnown       bool
@@ -349,8 +391,12 @@ type daemon struct {
 	// identity-verified device id, dishDir the state subdirectory holding
 	// that dish's accumulated counters. Empty until the first good tick
 	// (statDir falls back to the state root).
-	dishID  string
-	dishDir string
+	dishID       string
+	dishDir      string
+	watchID      string
+	histRevision uint64
+	verified     bool // adopted identity answered on this route and target
+	watchTarget  string
 
 	// Runtime dish target. conn is the live gRPC connection (swapped by the
 	// `set host` control command); client always wraps conn.
@@ -371,11 +417,12 @@ func newDaemon(cfg config, client api.DeviceClient) *daemon {
 		cfg:        cfg,
 		client:     client,
 		hyst:       newHyst(60, 300),
-		startWall:  time.Now(),
 		lastTickAt: time.Now(),
 		geoCh:      make(chan geoInfo, 1),
 		ctrlCh:     make(chan string, 4),
+		resetCh:    make(chan resetRequest, 1),
 	}
+	d.watchTarget = cfg.target
 	d.day.minute = -1 // no open bucket until the first sample
 	d.resetArrays()
 	d.notifyTokens, d.notifyAt = notifyBurst, time.Now() // notification bucket starts full

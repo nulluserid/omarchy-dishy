@@ -1,9 +1,11 @@
 package main
 
 import (
+	"iter"
 	"math"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -90,39 +92,58 @@ func percentile(sorted []float64, p float64) float64 {
 	return sorted[i]
 }
 
-// latStats computes p50/p95/mean (0.1 precision) over non-dropped samples.
-func latStats(series []*float64, max int) (p50, p95, mean float64) {
-	var s []float64
-	for i := len(series) - 1; i >= 0 && len(s) < max; i-- {
-		if series[i] != nil {
-			s = append(s, *series[i])
-		}
-	}
-	if len(s) == 0 {
-		return 0, 0, 0
-	}
-	sort.Float64s(s)
-	var sum float64
-	for _, v := range s {
-		sum += v
-	}
-	return round(percentile(s, 50), 1), round(percentile(s, 95), 1), round(sum/float64(len(s)), 1)
-}
-
-// dropMean is the mean drop rate over the newest n samples (0.0001 precision).
-func dropMean(series []*float64, n int) float64 {
-	var sum float64
-	var cnt int
-	for i := len(series) - 1; i >= 0 && cnt < n; i-- {
-		if series[i] != nil {
-			sum += *series[i]
-			cnt++
-		}
-	}
-	if cnt == 0 {
+// sampleWindow counts slots still in (now-seconds, now]. An unchanged
+// response ages out of the window just like a missed fetch.
+func sampleWindow(end, now time.Time, seconds int) int {
+	if end.IsZero() || end.After(now.Add(rpcTimeout)) {
 		return 0
 	}
-	return round(sum/float64(cnt), 4)
+	age := max(now.Unix()-end.Unix(), 0)
+	return int(max(int64(seconds)-age, 0))
+}
+
+// Select seconds before filtering missing measurements, never after.
+func recentValues(series []*float64, newest, seconds int) iter.Seq[float64] {
+	return func(yield func(float64) bool) {
+		for k := range min(seconds, len(series)) {
+			v := series[(newest-k+len(series))%len(series)]
+			if v != nil && !yield(*v) {
+				return
+			}
+		}
+	}
+}
+
+func latStats(series []*float64, newest, seconds int) lat5mStats {
+	s := make([]float64, 0, seconds)
+	var sum float64
+	for v := range recentValues(series, newest, seconds) {
+		s = append(s, v)
+		sum += v
+	}
+	if len(s) == 0 {
+		return lat5mStats{}
+	}
+	sort.Float64s(s)
+	return lat5mStats{
+		Samples: len(s),
+		P50:     round(percentile(s, 50), 1),
+		P95:     round(percentile(s, 95), 1),
+		Mean:    round(sum/float64(len(s)), 1),
+	}
+}
+
+func dropMean(series []*float64, newest, seconds int) (float64, int) {
+	var sum float64
+	var cnt int
+	for v := range recentValues(series, newest, seconds) {
+		sum += v
+		cnt++
+	}
+	if cnt == 0 {
+		return 0, 0
+	}
+	return round(sum/float64(cnt), 4), cnt
 }
 
 // snakeCase converts a protobuf Go field name to its snake_case id:

@@ -61,9 +61,29 @@ func (d *daemon) updateRoute(now time.Time) {
 	d.lastRoute, d.lastRouteKnown = fp, true
 	if changed {
 		d.vlog("default route: %s", fp)
+		d.invalidateNetwork(networkLeft)
 		d.routeChanged = true
 		d.lastRouteChangedUnix = now.Unix()
 		d.probeUntil = now.Add(probeWindow)
+	}
+}
+
+// There is only one outstanding request. Drain its result normally, but
+// never apply it to another network (even for a switch in the same second).
+func (d *daemon) invalidateNetwork(reason observationEnd) {
+	d.endObservation(reason)
+	d.geo = geoInfo{}
+	d.discardGeo = d.geoFetching
+	d.lastDishOK = false
+	d.verified = false
+	d.pendingID, d.pendingIDTicks = "", 0
+}
+
+func (d *daemon) checkTarget() {
+	if d.watchTarget != d.cfg.target {
+		d.watchTarget = d.cfg.target
+		d.invalidateNetwork(observationLost)
+		d.lastHist = time.Time{}
 	}
 }
 
@@ -93,7 +113,7 @@ func (d *daemon) updateLink(now time.Time, dishOK bool) {
 	switch {
 	case dishOK:
 		on, reason, positive = true, "dish", true
-	case geoEvidence(d.geo, now):
+	case d.geo.Ts >= d.lastRouteChangedUnix && geoEvidence(d.geo, now):
 		if d.geo.IsStarlink {
 			on, reason, positive = true, "egress", true
 		} else {
@@ -125,37 +145,11 @@ func (d *daemon) updateLink(now time.Time, dishOK bool) {
 	}
 }
 
-// linkConfirmed answers whether the CURRENT evidence positively says
-// Starlink — not a held grace belief. Outage tracking and daily booking gate
-// on this (CONTRACT.md "Notifications": suppressed during grace), so a
-// network with no evidence at all never books "Starlink offline" time.
-func (d *daemon) linkConfirmed() bool {
-	switch d.link.Reason {
-	case "dish", "egress":
-		return true
-	}
-	return false
-}
-
 // onLinkChange reacts to an onStarlink flip.
 func (d *daemon) onLinkChange(now time.Time, on bool) {
-	if on {
-		d.failed = 0
-		if d.openOutage != nil {
-			// Back on the dish mid-outage: re-arm so a persisting dish outage
-			// notifies again instead of silently staying open.
-			d.openOutage = nil
-		}
-		return
-	}
-	// Leaving the Starlink network: close any open local outage quietly (the
-	// machine left, the dish did not fail) and log the end without a
-	// notification — CONTRACT.md "Off-network accounting".
-	if d.openOutage != nil {
-		cause := d.openOutage.cause
-		durS := now.Unix() - d.openOutage.start
-		d.openOutage = nil
-		d.emit(event{Type: "outage_end", Cause: cause + " (left network)", DurS: durS}, "", "")
+	if !on {
+		d.verified = false
+		d.endObservation(networkLeft)
 	}
 }
 
@@ -163,7 +157,7 @@ func (d *daemon) onLinkChange(now time.Time, on bool) {
 // evidence (positive or negative). Results older than the grace window count
 // as no evidence at all.
 func geoEvidence(g geoInfo, now time.Time) bool {
-	return g.Ts > 0 && now.Unix()-g.Ts <= int64(linkGraceWindow.Seconds())
+	return g.Ts > 0 && g.Ts <= now.Unix() && now.Unix()-g.Ts <= int64(linkGraceWindow.Seconds())
 }
 
 // geoMaxAge bounds the last-good policy. A failed lookup keeps the stored
@@ -178,7 +172,7 @@ const geoMaxAge = 15 * time.Minute
 // geoPublishable answers whether the stored geo result still goes into
 // status.json: present, and no older than geoMaxAge.
 func geoPublishable(g geoInfo, now time.Time) bool {
-	return g.Ts > 0 && now.Sub(time.Unix(g.Ts, 0)) <= geoMaxAge
+	return g.Ts > 0 && g.Ts <= now.Unix() && now.Sub(time.Unix(g.Ts, 0)) <= geoMaxAge
 }
 
 // maybeFetchGeo starts an egress lookup when the stored one is due.
@@ -209,6 +203,11 @@ func (d *daemon) maybeFetchGeo(now time.Time, active bool) {
 	if d.geoFetching {
 		return
 	}
+	// A rotating target or dish can invalidate every result. Still respect
+	// the transition cadence, except for an actual route change.
+	if !d.routeChanged && now.Sub(d.lastGeoLaunch) < d.cfg.geoTransitionInterval {
+		return
+	}
 	// Failure backoff, except across a default-route change.
 	if d.lastGeoFailUnix != 0 && !d.routeChanged &&
 		now.Sub(time.Unix(d.lastGeoFailUnix, 0)) < d.cfg.geoInterval {
@@ -233,6 +232,7 @@ func (d *daemon) maybeFetchGeo(now time.Time, active bool) {
 func (d *daemon) startGeoFetch() {
 	d.geoFetching = true
 	at := time.Now() // answer describes the network as of the request launch
+	d.lastGeoLaunch = at
 	go func() {
 		g, err := d.fetchGeo(at)
 		if err != nil {
@@ -260,6 +260,10 @@ func (d *daemon) drainGeo() {
 
 func (d *daemon) applyGeo(g geoInfo) {
 	d.geoFetching = false
+	if d.discardGeo {
+		d.discardGeo = false
+		return
+	}
 	if g.Ts == 0 {
 		// Failed lookup: keep the last known result — last-good, published
 		// for at most geoMaxAge (geoPublishable) — and anchor the failure

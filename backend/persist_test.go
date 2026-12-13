@@ -332,9 +332,20 @@ func TestAppendEventRotation(t *testing.T) {
 }
 
 func TestDailyRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	d := newDaemon(config{dir: dir}, nil)
-	d.daily = dailyFile{Date: "2026-10-19", DownBytes: 1234, UpBytes: 567,
+	root := t.TempDir()
+	partition := func() *daemon {
+		d := newDaemon(config{dir: root}, nil)
+		d.dishID = "ut-test"
+		d.dishDir = d.partitionDir(d.dishID)
+		return d
+	}
+	d := partition()
+	dir := d.dishDir
+	if !d.preparePartition(d.dishID, true) {
+		t.Fatal("prepare partition")
+	}
+	d.daily = dailyFile{Date: t0.Format(time.DateOnly), DownBytes: 1234, UpBytes: 567,
+		Version: dailyVersion, Since: t0.Unix(), Cutoff: t0.Unix(),
 		LastSeen: 1760000000,
 		AllTime:  dailyAllTime{DownBytes: 872400000000}}
 	mb, merr := marshalCompact(d.daily)
@@ -344,14 +355,14 @@ func TestDailyRoundTrip(t *testing.T) {
 	if err := atomicWrite(filepath.Join(dir, "daily.json"), mb); err != nil {
 		t.Fatal(err)
 	}
-	d2 := newDaemon(config{dir: dir}, nil)
-	d2.loadDaily()
+	d2 := partition()
+	d2.loadDaily(t0, false)
 	if d2.daily != d.daily {
 		t.Errorf("round trip: %+v != %+v", d2.daily, d.daily)
 	}
 	// A pre-stamp file (≤ v1.4) is seeded from its mtime on load, freezing
 	// the retention stamp (CONTRACT.md retention).
-	seed := dailyFile{Date: "2026-10-19", DownBytes: 5}
+	seed := dailyFile{Date: t0.Format(time.DateOnly), DownBytes: 5}
 	sb, serr := marshalCompact(seed)
 	if serr != nil {
 		t.Fatal(serr)
@@ -361,20 +372,20 @@ func TestDailyRoundTrip(t *testing.T) {
 	}
 	mtime := t0
 	os.Chtimes(filepath.Join(dir, "daily.json"), mtime, mtime)
-	d4 := newDaemon(config{dir: dir}, nil)
-	d4.loadDaily()
+	d4 := partition()
+	d4.loadDaily(t0.Add(time.Hour), false)
 	if d4.daily.LastSeen != mtime.Unix() {
 		t.Errorf("stampless file not seeded: LastSeen = %d, want %d", d4.daily.LastSeen, mtime.Unix())
 	}
-	if d4.daily.DownBytes != 5 {
+	if d4.daily.Uncorrected == nil || d4.daily.Uncorrected.DownBytes != 5 || d4.daily.DownBytes != 0 {
 		t.Errorf("seeded counters lost: %+v", d4.daily)
 	}
-	// Corrupt file: starts fresh without failing.
+	// Corrupt file: usage blocked without failing the daemon.
 	if err := os.WriteFile(filepath.Join(dir, "daily.json"), []byte("{oops"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	d3 := newDaemon(config{dir: dir}, nil)
-	d3.loadDaily()
+	d3 := partition()
+	d3.loadDaily(t0, false)
 	if d3.daily.DownBytes != 0 {
 		t.Errorf("corrupt daily not discarded: %+v", d3.daily)
 	}
@@ -386,8 +397,8 @@ func TestDailyRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "daily.json"), []byte(oversize), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	d5 := newDaemon(config{dir: dir}, nil)
-	d5.loadDaily()
+	d5 := partition()
+	d5.loadDaily(t0, false)
 	if d5.daily.DownBytes != 0 {
 		t.Errorf("oversize daily loaded: %+v", d5.daily)
 	}

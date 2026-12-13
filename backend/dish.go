@@ -15,12 +15,14 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -66,16 +68,25 @@ func (d *daemon) publishedDir() string {
 	return dishDirName(d.dishID)
 }
 
-// securePartition tightens the dishes/ root and the current dish's partition
-// to 0700 — once, when a partition is created, adopted or switched to, never
-// per tick. Nothing else inside is touched: historical file and directory
-// modes stay exactly as they are (a recorded decision).
-func (d *daemon) securePartition() {
-	for _, p := range []string{filepath.Join(d.cfg.dir, dishesDirName), d.dishDir} {
-		if err := os.Chmod(p, 0o700); err != nil {
-			d.vlog("chmod %s: %v", p, err)
+// Check both components before reading, chmod'ing or sweeping a partition.
+// Never follow a link from the state root to another directory.
+func ownedDirectory(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.IsDir() && int(fi.Sys().(*syscall.Stat_t).Uid) == os.Getuid()
+}
+
+func (d *daemon) preparePartition(id string, create bool) bool {
+	for _, path := range []string{filepath.Join(d.cfg.dir, dishesDirName), d.partitionDir(id)} {
+		if create {
+			if err := os.Mkdir(path, 0o700); err != nil && !os.IsExist(err) {
+				return false
+			}
+		}
+		if !ownedDirectory(path) || os.Chmod(path, 0o700) != nil {
+			return false
 		}
 	}
+	return true
 }
 
 // statDir is where THIS dish's accumulated state files go: the dish's
@@ -88,10 +99,8 @@ func (d *daemon) statDir() string {
 	return d.cfg.dir
 }
 
-// adoptLastDish restores the last-seen dish's partition at startup so
-// counters continue in the right place even while that dish is unreachable
-// (fail ticks book into the correct dish before the first identity-verified
-// answer arrives). config.json's lastDish is written by switchDish.
+// adoptLastDish restores the last-seen partition. Its identity must still
+// answer before observations can resume.
 func (d *daemon) adoptLastDish(now time.Time) {
 	dc, ok := loadDaemonConfig(d.cfg.dir)
 	if !ok || dc.LastDish == "" {
@@ -101,53 +110,58 @@ func (d *daemon) adoptLastDish(now time.Time) {
 	// absolute: d.dishID only ever holds a clipped id, whatever it says.
 	id := clip(dc.LastDish, maxDishStrRunes)
 	p := d.partitionDir(id)
-	if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+	if !d.preparePartition(id, false) {
 		return
 	}
 	d.dishID = id
 	d.dishDir = p
-	d.securePartition()
-	d.loadDaily()
+	d.loadDaily(now, false)
 	d.initDay(now)
+	d.startWatch(now)
 	d.vlog("dish: adopted partition %s (%s)", dishDirName(id), id)
+}
+
+func (d *daemon) startWatch(now time.Time) {
+	var id [16]byte
+	rand.Read(id[:])
+	d.watchID, d.histRevision = hex.EncodeToString(id[:]), 0
+	d.lastHist = time.Time{}
+	d.lastStatus = nil
+	d.verified = false
+	d.observedAt = time.Time{}
+	d.loadOutages(now)
 }
 
 // switchDish moves all dish-derived accumulated state to the partition of
 // the dish that just answered with a different identity. Runs only from the
 // tick loop, so the swap is race-free with in-flight RPCs. A first sighting
 // switches too: stats live in partitions from the very first tick. An open
-// outage closes here (see below) — announced as a dish-switch recovery, not
-// the old dish's "online".
+// outage closes here, without claiming the previous dish recovered.
 //
 // Reset on switch: the history ring and ingest cursor (the new dish's ring
 // is consumed fresh), the usage epoch (its pre-switch ring bytes are not
 // today's usage), session counters, outage tracking and watermark, warm
 // state (the new dish re-primes alerts/outages quietly on its first ONLINE),
-// obstruction hysteresis, and the map. geo/link/route state is network-level
-// and keeps its own change detection.
-func (d *daemon) switchDish(now time.Time, id, hw string) {
+// obstruction hysteresis, and the map.
+func (d *daemon) switchDish(now time.Time, id, hw string) bool {
+	d.resetGuard = ""
+	if !d.flushDaily() || !d.preparePartition(id, true) {
+		d.vlog("dish: cannot safely switch partitions")
+		return false
+	}
 	old := d.dishID
 	if d.day.dirty || d.day.minute >= 0 {
 		d.persistDay(now, true) // final write into the outgoing partition
 	}
-	if d.openOutage != nil {
-		cause, started := d.openOutage.cause, d.openOutage.start
-		d.openOutage = nil // the outage belonged to the old dish's watch
-		durS := now.Unix() - started
-		// The old dish never returned, so this is not its plain "online"
-		// note — but its outage-start notification was heard, and silence
-		// on recovery reads as a widget stuck offline while the new dish
-		// serves fine (observed 2026-11-16). Announce the recovery by
-		// name instead.
-		d.emit(event{Type: "outage_end", Cause: cause + " (dish switched)",
-			DurS: durS},
-			"Starlink online (dish switched)",
-			fmt.Sprintf("down %dm %ds — now on %s", durS/60, durS%60, dishLabel(id, hw)))
+	if old != "" {
+		d.invalidateNetwork(dishSwitched)
+	} else {
+		d.endObservation(dishSwitched)
 	}
+	d.saveOutages()
 	d.emit(event{Type: "dish_switch", From: old, To: id}, "", "")
 
 	d.maxDishOutageStart = 0
-	d.lastOutages = nil
 	d.failed = 0
 	d.prevState = ""
 	d.prevAlerts = nil
@@ -158,29 +172,27 @@ func (d *daemon) switchDish(now time.Time, id, hw string) {
 	d.lastObs = obsStats{}
 	d.lastPowerW = 0
 	d.lastSampleWall = time.Time{}
+	d.lastHist = time.Time{}
 	d.hasHist = false
 	d.resetArrays()
 	d.sampled = false
 	d.prevCur = 0
 	d.haveUptime = false
 	d.lastUptime = 0
+	d.lastHistBoot = 0
+	d.baselineAt = time.Time{}
 	d.lastNewest = 0
-	d.startWall = now
 	d.sessionS = 0
 	d.sessionOnlineS = 0
 
 	d.dishID = id
 	d.dishDir = d.partitionDir(id)
-	if err := os.MkdirAll(d.dishDir, 0o700); err != nil {
-		d.vlog("partition %s: %v", dishDirName(id), err)
-	}
-	d.securePartition()
 	d.pendingID, d.pendingIDTicks = "", 0
 	d.lastOutageAnnounce = 0
-	d.daily = dailyFile{} // replaced by the partition's counters below
-	d.loadDaily()
+	d.loadDaily(now, true)
 	d.day = dayAccum{minute: -1}
 	d.initDay(now)
+	d.startWatch(now)
 	// Cardinality bound: identity churn (hostile or unlucky) must not grow
 	// the partition set without limit. Debounced switches make this rare.
 	d.evictPartitions(now)
@@ -189,19 +201,7 @@ func (d *daemon) switchDish(now time.Time, id, hw string) {
 		d.vlog("write %s: %v", configName, err)
 	}
 	d.vlog("dish switch: %q -> %q (partition %s)", old, id, dishDirName(id))
-}
-
-// dishLabel names a dish in notifications: the hardware string the panel
-// shows (e.g. "mini1_panda_prod1"), or the id's leading short form when the
-// dish did not report one.
-func dishLabel(id, hw string) string {
-	if hw != "" {
-		return hw
-	}
-	if short, _, ok := strings.Cut(id, "-"); ok && short != "" {
-		return short
-	}
-	return id
+	return true
 }
 
 // tidyDishes is the retention sweep: a dish partition with no connection
@@ -219,10 +219,10 @@ func dishLabel(id, hw string) string {
 func (d *daemon) tidyDishes(now time.Time) {
 	cutoff := now.AddDate(0, 0, -dayKeep)
 	root := filepath.Join(d.cfg.dir, dishesDirName)
-	entries, err := os.ReadDir(root)
-	if err == nil {
+	if ownedDirectory(root) {
+		entries, _ := os.ReadDir(root)
 		for _, e := range entries {
-			if !e.IsDir() {
+			if !e.IsDir() || !ownedDirectory(filepath.Join(root, e.Name())) {
 				continue
 			}
 			dir := filepath.Join(root, e.Name())
@@ -250,6 +250,9 @@ func (d *daemon) tidyDishes(now time.Time) {
 // cost is rare.
 func (d *daemon) evictPartitions(now time.Time) {
 	root := filepath.Join(d.cfg.dir, dishesDirName)
+	if !ownedDirectory(root) {
+		return
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
@@ -260,7 +263,7 @@ func (d *daemon) evictPartitions(now time.Time) {
 	}
 	var parts []part
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || !ownedDirectory(filepath.Join(root, e.Name())) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
@@ -270,13 +273,18 @@ func (d *daemon) evictPartitions(now time.Time) {
 		return
 	}
 	sort.Slice(parts, func(i, j int) bool { return parts[i].last.Before(parts[j].last) })
-	for _, p := range parts[:len(parts)-maxDishPartitions] {
+	excess := len(parts) - maxDishPartitions
+	for _, p := range parts {
+		if excess == 0 {
+			break
+		}
 		if filepath.Join(root, p.name) == d.dishDir {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(root, p.name)); err != nil {
 			d.vlog("evict %s: %v", p.name, err)
 		} else {
+			excess--
 			d.vlog("evicted dish partition %s (cap %d)", p.name, maxDishPartitions)
 		}
 	}
@@ -302,7 +310,7 @@ func partitionLastActivity(dir string) time.Time {
 	if !haveStamp {
 		// Pre-stamp file, or an unreadable or oversize daily.json: mtime is
 		// the best remaining signal (pre-1.5 partitions and drive-bys).
-		if fi, err := os.Stat(filepath.Join(dir, "daily.json")); err == nil {
+		if fi, err := os.Lstat(filepath.Join(dir, "daily.json")); err == nil {
 			last = fi.ModTime()
 		}
 	}

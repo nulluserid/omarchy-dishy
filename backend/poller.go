@@ -1,11 +1,9 @@
 package main
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -73,26 +71,26 @@ func (d *daemon) warn(msg string) {
 // cadence, hist.json writes, obstruction-map refreshes.
 func (d *daemon) tick(active bool) {
 	now := time.Now()
-	d.drainGeo()
+	d.checkTarget()
+	d.checkObservationGap(now)
 	d.updateRoute(now)
+	d.drainGeo()
 	d.maybeFetchGeo(now, active)
 
-	// Real elapsed: the cadence varies idle/active. Booked at most
-	// maxBookedDt — timers freeze across suspend, and a laptop waking after
-	// hours must not enter those hours as dish downtime.
+	// A suspend can advance only wall time. Neither a sleep nor a clock
+	// step is evidence about availability.
 	dt := now.Sub(d.lastTickAt)
-	d.lastTickAt = now
-	if dt > maxBookedDt || dt < 0 {
-		if dt > maxBookedDt {
-			dt = maxBookedDt
-		} else {
-			dt = 0
-		}
+	gap := observationGap(now, d.lastTickAt)
+	if gap {
+		dt = 0
 	}
+	d.lastTickAt = now
 
 	// History ingest runs every active tick and every idleHistInterval in the
 	// background (keeps dailies accurate and the ring current at 60s cost).
-	fetchHist := active || now.Sub(d.lastHist) >= d.cfg.idleHistInterval
+	// Go's monotonic clock can stop across suspend. Compare against wall
+	// time as well so wake-up need not wait out the rest of an idle lease.
+	fetchHist := active || gap || now.Sub(d.lastHist) >= d.cfg.idleHistInterval
 
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 	resp, err := d.client.Handle(ctx, &api.Request{Request: &api.Request_GetStatus{GetStatus: &api.GetStatusRequest{}}})
@@ -107,7 +105,8 @@ func (d *daemon) tick(active bool) {
 	// back AS a Starlink dish. Residential cable modems / routers can hold
 	// the dish's address and respond, but never with dish device info.
 	if s == nil || s.GetDeviceInfo() == nil {
-		d.failTick(now, "not answering as a Starlink dish (no device info)", dt, active)
+		d.pendingID, d.pendingIDTicks = "", 0
+		d.publishPendingTick(now, "not answering as a Starlink dish (no device info)")
 		d.postTick(now, false)
 		return
 	}
@@ -166,14 +165,25 @@ func (d *daemon) probeArmAllowed(now time.Time) bool {
 // identity-switch candidate: nothing is booked, ingested, or transitioned
 // until the same id persists, so a hostile rotating id never touches
 // accumulated state.
-func (d *daemon) publishPendingTick(now time.Time, s *dish.DishGetStatusResponse) {
-	state, detail := deriveState(s)
-	d.warn("")
-	sf := d.buildStatus(now, s, state, detail)
-	d.persist(now, sf, nil)
+func (d *daemon) publishPendingTick(now time.Time, msg string) {
+	d.resetGuard = ""
+	if d.pendingID == "" {
+		d.endObservation(observationLost)
+	}
+	d.verified = false
+	d.observedAt = time.Time{}
+	d.failed = 0
+	d.updateLink(now, false)
+	d.saveOutages()
+	d.persist(now, &statusFile{
+		Ts: now.Unix(), Pending: true, State: "OFFLINE", Error: msg,
+		Alerts: []alert{}, Outages: []outage{}, Link: d.link,
+	}, nil)
 }
 
 func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, fetchHist bool, dt time.Duration) {
+	d.checkTarget()
+	d.checkObservationGap(now)
 	// Dish identity: accumulated state is per dish. A different id than the
 	// loaded partition — including the first sighting after start — switches
 	// before anything books (CONTRACT.md v4). A new id from a KNOWN dish must
@@ -183,27 +193,41 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 	// (identifyDish): the id compared here is the same one that reaches the
 	// partition, every state file and the notification text.
 	ident := identifyDish(s)
-	if id := ident.ID; id != "" {
-		switch {
-		case d.dishID == "":
-			d.switchDish(now, id, ident.HW) // first sighting adopts immediately
-		case id == d.dishID:
-			d.pendingID, d.pendingIDTicks = "", 0
-		case id == d.pendingID:
-			d.pendingIDTicks++
-			if d.pendingIDTicks >= dishSwitchDebounceTicks {
-				d.switchDish(now, id, ident.HW)
-			} else {
-				d.publishPendingTick(now, s)
-				return
-			}
-		default:
-			d.pendingID, d.pendingIDTicks = id, 1
-			d.publishPendingTick(now, s)
+	id := ident.ID
+	if strings.TrimSpace(id) == "" {
+		d.pendingID, d.pendingIDTicks = "", 0
+		d.publishPendingTick(now, "missing dish identity")
+		return
+	}
+	switch {
+	case d.dishID == "":
+		if !d.switchDish(now, id, ident.HW) {
+			d.publishPendingTick(now, "dish partition unavailable")
 			return
 		}
+	case id == d.dishID:
+		d.pendingID, d.pendingIDTicks = "", 0
+	default:
+		if id != d.pendingID {
+			d.pendingID, d.pendingIDTicks = id, 0
+		}
+		d.pendingIDTicks++
+		if d.pendingIDTicks < dishSwitchDebounceTicks {
+			d.publishPendingTick(now, "confirming dish identity")
+			return
+		}
+		if !d.switchDish(now, id, ident.HW) {
+			d.publishPendingTick(now, "dish partition unavailable")
+			return
+		}
+		fetchHist = true
 	}
 	state, detail := deriveState(s)
+	if !d.verified {
+		d.endObservation(observationLost)
+		dt = 0
+	}
+	d.verified = true
 	d.lastStatus = s
 	d.updateLink(now, true)
 	// Identity-verified dish answer: advance the stamp exactly here — the
@@ -216,47 +240,29 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 	// partition ages out even though its daily.json keeps being written
 	// (pre-stamp files are seeded from mtime at load, freezing the stamp).
 	d.daily.LastSeen = now.Unix()
+	d.rollDaily(now)
 
 	// History: delta-process the ring and refresh dish-reported outages.
 	histOK := false
+	var usageCursor uint64
 	var res ingestResult
-	if fetchHist {
-		// Freshness window for dish-reported outages spans the ingest gap:
-		// with a 60 s background cadence an outage observed on resume is
-		// still announced, while a settled ring stays watermark-only.
-		ingestGap := now.Sub(d.lastHist)
+	if fetchHist || d.failed > 0 {
+		ingestGap := now.Round(0).Sub(d.lastHist.Round(0))
 		var h *api.Response
 		h = d.fetch(now, &api.Request{Request: &api.Request_GetHistory{GetHistory: &api.GetHistoryRequest{}}})
 		// Every array consume() indexes must be the full ring: a short or
 		// hostile response (a LAN endpoint answering as the dish can send
 		// 900 latencies with an empty drop array) is rejected whole, never
 		// ingested — an index panic here would crash-loop the daemon.
-		if hh := h.GetDishGetHistory(); hh != nil &&
-			len(hh.GetPopPingLatencyMs()) == ringSize &&
-			len(hh.GetPopPingDropRate()) == ringSize &&
-			len(hh.GetDownlinkThroughputBps()) == ringSize &&
-			len(hh.GetUplinkThroughputBps()) == ringSize {
+		if hh := h.GetDishGetHistory(); fullHistory(hh) {
 			uptime, haveUp := uint64(0), false
 			if ds := s.GetDeviceState(); ds != nil {
 				uptime, haveUp = ds.GetUptimeS(), true
 			}
-			// The live power figure follows the dish's latest accepted answer,
-			// not its cursor. One without a full powerIn ring leaves no reading,
-			// whether or not ingest() finds a new sample to apply below: an
-			// unchanged cursor returns from ingest() before consume() runs.
-			// The ring keeps what it measured and turns null as it moves on;
-			// ingest() takes the figure from the ring's newest slot again as
-			// soon as an answer carries the ring, moved cursor or not.
-			if len(hh.GetPowerIn()) != ringSize {
-				d.lastPowerW = 0
-			}
 			res = d.ingest(hh, uptime, haveUp, now)
+			usageCursor = hh.GetCurrent()
 			d.lastHist = now
-			// Bounded once, at ingestion: both consumers below see the same
-			// newest maxOutageEntries outages, never the delivered list whole.
-			outages := newestOutages(hh.GetOutages(), maxOutageEntries)
-			d.observeDishOutages(outages, now, ingestGap)
-			d.lastOutages = toOutages(outages)
+			d.observeDishOutages(hh.GetOutages(), now, ingestGap)
 			histOK = true
 		} else if h != nil {
 			d.vlog("history: short response")
@@ -304,34 +310,18 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 
 	// Daily/session counters — only while on the Starlink network
 	// (CONTRACT.md "Off-network accounting": parked elsewhere ≠ dish downtime).
-	d.rollDaily(now)
-	if d.link.OnStarlink {
-		if histOK {
-			d.daily.DownBytes += res.downBytes
-			d.daily.UpBytes += res.upBytes
-		} else {
-			secs := dt.Seconds()
-			d.daily.DownBytes += int64(s.GetDownlinkThroughputBps() / 8 * float32(secs))
-			d.daily.UpBytes += int64(s.GetUplinkThroughputBps() / 8 * float32(secs))
-		}
-		dtS := int64(dt.Seconds() + 0.5)
-		d.daily.TotalS += dtS
-		d.sessionS += dtS
-		if state == "ONLINE" {
-			d.daily.OnlineS += dtS
-			d.sessionOnlineS += dtS
-		}
+	if histOK {
+		d.bookHistory(now, s, usageCursor, res.usage)
 	}
 
+	if d.failed == 0 {
+		d.bookAvailability(now, state == "ONLINE")
+	}
+	d.observedAt = now
+	d.annotateOutages(now, state, s)
 	d.handleTransitions(now, s, state, dt)
-
-	// Close an open outage once we are back online.
-	if d.openOutage != nil && state == "ONLINE" {
-		cause := d.openOutage.cause
-		durS := now.Unix() - d.openOutage.start
-		d.openOutage = nil
-		d.emit(event{Type: "outage_end", Cause: cause, DurS: durS},
-			"Starlink online", fmt.Sprintf("down %dm %ds", durS/60, durS%60))
+	if d.openOutage != nil && (state == "ONLINE" || d.openOutage.cause == unreachable) {
+		d.closeOutage(contactRestored)
 	}
 	d.failed = 0
 
@@ -345,43 +335,31 @@ func (d *daemon) goodTick(now time.Time, s *dish.DishGetStatusResponse, active, 
 	d.persist(now, sf, hf)
 }
 
-// failTick handles a failed GetStatus: state OFFLINE, ok:false, fresh status.
-// Outage tracking and daily booking require CONFIRMED evidence of being on
-// Starlink (dish/egress) — a grace hold or a no-evidence state books nothing
-// and notifies nothing (a parked or portal-walled machine is not dish
-// downtime).
-//
-// Egress-confirmed outages carry one extra gate: the geo answer must postdate
-// the last default-route change. Stale home geo still says AS14593 after
-// leaving, and "walked out of Wi-Fi range into a dead network" is leaving,
-// not dish downtime — the announcement waits for evidence captured on the
-// current route. The gate opens on either post-change signal: fresh geo
-// (lookups succeed) or link.lastDishOK — renewed ONLY by identity-verified
-// good ticks, never by geo application — so a real at-home dish outage behind
-// a flaky route still notifies even when egress lookups cannot succeed (dish
-// deaths normally kill that path too). Geo results are stamped at request
-// launch, so a lookup in flight across the route change cannot fake either
-// term. (updateLink has already recomputed the reason, and a failing dish RPC
-// can never leave reason "dish" here, so this gates exactly the egress path.)
+// An egress answer can keep the widget visible but cannot identify a
+// terminal. Only consecutive misses on a verified route bracket an observed
+// loss of contact. A single miss and the interval to recovery are unknown.
 func (d *daemon) failTick(now time.Time, msg string, dt time.Duration, active bool) {
-	d.failed++
+	d.checkTarget()
+	d.checkObservationGap(now)
+	d.pendingID, d.pendingIDTicks = "", 0
 	d.warn("status rpc: " + msg)
 	d.updateLink(now, false)
-	if d.linkConfirmed() {
-		if d.failed >= 2 && d.openOutage == nil && d.warm &&
-			(d.geo.Ts >= d.lastRouteChangedUnix || d.link.LastDishOK >= d.lastRouteChangedUnix) {
-			// Contract: an outage is >=2 consecutive failed ticks. Warm-gated:
-			// a daemon that starts while the dish is already unreachable stays
-			// quiet (e.g. boot races), same as dish-reported outages.
-			d.openOutage = &outageTrack{cause: "OFFLINE", start: now.Unix()}
-			d.daily.Outages++
-			d.emit(event{Type: "outage_start", Cause: "OFFLINE"},
-				"Starlink offline", humanizeCause("OFFLINE"))
-		}
+	if d.dishID != "" {
 		d.rollDaily(now)
-		dtS := int64(dt.Seconds() + 0.5)
-		d.daily.TotalS += dtS
-		d.sessionS += dtS
+	}
+	if d.verified && d.warm && !d.observedAt.IsZero() && d.link.Reason == "egress" && d.link.LastDishOK >= d.lastRouteChangedUnix {
+		d.failed++
+		if d.failed >= 2 {
+			d.bookAvailability(now, false)
+			d.observeUnreachable(now)
+		}
+		d.observedAt = now
+	} else {
+		d.endObservation(observationLost)
+	}
+	if d.dishID == "" || (!d.verified && d.lastStatus != nil && d.link.OnStarlink) {
+		d.publishPendingTick(now, msg)
+		return
 	}
 
 	sf := d.buildStatusFail(now, msg)
@@ -416,283 +394,163 @@ func requestName(req *api.Request) string {
 // ---- history ring processing ----
 
 type ingestResult struct {
-	samples   int
-	downBytes int64
-	upBytes   int64
+	samples int
+	usage   []usageSample
 }
 
-// ingest delta-processes the history ring via the `current` cursor.
-// Reboots are detected by dish uptime regression, which disambiguates the
-// cursor wrapping from an actual reset. On the first tick (and after a
-// reboot) the whole ring is consumed so graphs are immediately complete;
-// usage counters are gated per-sample by wall time (see consume) so a
-// restart never re-counts the overlap. An unchanged cursor applies nothing,
-// but the live power figure still follows the answer (takeLivePower).
+type usageSample struct {
+	counter        uint64 // one-based, newest is current
+	wall           time.Time
+	downBps, upBps float64
+}
+
+func fullHistory(h *dish.DishGetHistoryResponse) bool {
+	return len(h.GetPopPingLatencyMs()) == ringSize &&
+		len(h.GetPopPingDropRate()) == ringSize &&
+		len(h.GetDownlinkThroughputBps()) == ringSize &&
+		len(h.GetUplinkThroughputBps()) == ringSize
+}
+
+// current is a cumulative count: read [max(previous, current-900, 0), current).
+// Only array access wraps. A counter regression cannot be a normal wrap.
 func (d *daemon) ingest(h *dish.DishGetHistoryResponse, uptime uint64, haveUptime bool, now time.Time) ingestResult {
+	if !fullHistory(h) {
+		return ingestResult{}
+	}
 	cur := h.GetCurrent()
-	if !d.sampled {
+	boot := d.lastStatus.GetDeviceInfo().GetBootcount()
+	reboot := d.sampled && (boot != d.lastHistBoot ||
+		(haveUptime && d.haveUptime && uptime < d.lastUptime))
+	prev := d.prevCur
+	now = now.Round(0) // wall time includes suspend
+	if !d.sampled || reboot || cur < prev {
+		// After a discontinuity only a ring that fits entirely in a
+		// demonstrably new boot can be backfilled. Otherwise take a baseline.
+		proven := reboot && haveUptime && cur <= uptime &&
+			!d.lastSampleWall.IsZero() && float64(uptime) <= now.Sub(d.lastSampleWall).Seconds()
+		if d.sampled && !proven {
+			prev = cur
+			d.baselineAt = now
+		} else {
+			prev = 0
+			d.baselineAt = time.Time{}
+		}
 		d.resetArrays()
-		d.sampled = true
-		d.prevCur = cur
-		d.markUptime(uptime, haveUptime)
-		return d.consume(h, ringSize, int(cur), now)
+		d.hasHist, d.haveUptime = false, false
+		d.lastSampleWall = time.Time{}
+		d.lastNewest = 0
+	} else if !d.baselineAt.IsZero() && cur > prev {
+		// A stale reply followed by the original counter is not a burst
+		// of new traffic. Require the delta to fit the elapsed interval
+		// before resuming a stream with uncertain continuity.
+		if float64(cur-prev) > now.Sub(d.baselineAt).Seconds()+rpcTimeout.Seconds() {
+			prev = cur
+			d.baselineAt = now
+		} else {
+			d.baselineAt = time.Time{}
+		}
 	}
-
-	var count int
-	switch {
-	case haveUptime && d.haveUptime && uptime < d.lastUptime:
-		// Dish rebooted: cursor went backwards; the whole ring is new.
-		d.resetArrays()
-		count = ringSize
-		d.vlog("history: dish reboot detected, ring reset")
-	case cur >= d.prevCur:
-		count = int(cur - d.prevCur)
-	default: // normal ring wrap
-		count = ringSize - int(d.prevCur) + int(cur)
+	d.sampled, d.prevCur, d.lastHistBoot = true, cur, boot
+	if haveUptime {
+		d.haveUptime, d.lastUptime = true, uptime
 	}
-	if count < 0 {
-		// A hostile `current` can wrap the uint64 delta past int: treat it
-		// as too-far-behind and re-read the whole ring instead of skipping.
-		count = ringSize
+	// The chart starts empty after adoption. Reconstruct only the suffix
+	// whose placement survived in the ledger, at its original sample time.
+	cp := d.daily.Checkpoint
+	anchored := cp.Ts != 0 && cp.Boot == boot && !(haveUptime && cp.HaveUptime && uptime < cp.Uptime)
+	if anchored {
+		end, skip := cp.placement(now, cur)
+		if skip != 0 && skip >= prev {
+			d.resetArrays()
+			d.hasHist = false
+			d.lastSampleWall = time.Time{}
+			prev = skip
+		}
+		now = end
 	}
-	if count > ringSize {
-		count = ringSize // too far behind: re-read the whole ring
-	}
-	d.prevCur = cur
-	d.markUptime(uptime, haveUptime)
+	count := min(cur-prev, uint64(ringSize))
+	d.lastPowerW = 0
 	if count == 0 {
-		// Nothing new to apply, but the answer is still the dish's latest
-		// word on power: the figure follows the ring's newest slot, which
-		// holds the same sample as before.
-		d.takeLivePower(h, int(cur))
+		d.takeLivePower(h)
 		return ingestResult{}
 	}
-	return d.consume(h, count, int(cur), now)
-}
-
-func (d *daemon) markUptime(uptime uint64, have bool) {
-	if have {
-		d.haveUptime = true
-		d.lastUptime = uptime
+	if !anchored && d.hasHist && count < ringSize {
+		// Preserve one-second spacing across ordinary RPC jitter. A clock
+		// step or a stalled stream breaks the implicit spacing of the chart;
+		// never slide the old slots along to the new anchor.
+		next := d.lastSampleWall.Add(time.Duration(count) * time.Second)
+		if now.Sub(next).Abs() <= rpcTimeout {
+			now = next
+		} else {
+			d.resetArrays()
+		}
 	}
+	return d.consume(h, count, cur, now)
 }
 
-// consume applies the newest `count` samples ending at global index `newest`.
-// Usage bytes are counted only for samples whose wall time (newest - offset
-// seconds) postdates the daemon's start: the ring is always fully read for
-// graphs, and this gate keeps a restart from re-counting the overlap.
-//
-// Firmware 2026.09.24+ fills skipped history seconds with zeroed samples
-// (dropRate 0, latency 0 — impossible for a real ping). Those phantoms are
-// forward-filled from the previous real sample so graphs and live numbers
-// stay meaningful; they contribute no usage bytes.
-func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, newest int, now time.Time) ingestResult {
-	lat := h.GetPopPingLatencyMs()
-	down := h.GetDownlinkThroughputBps()
-	up := h.GetUplinkThroughputBps()
-	pow := h.GetPowerIn()
-	drop := h.GetPopPingDropRate()
-	hasPow := len(pow) == ringSize
-	// Defense in depth: goodTick rejects responses whose required arrays
-	// are not the full ring; consume never indexes past the end even if a
-	// future caller forgets (the slots below are bounded by ringSize).
-	if len(lat) != ringSize || len(drop) != ringSize || len(down) != ringSize || len(up) != ringSize {
-		d.vlog("history: short arrays, skipping ingest")
+// Leave enough room even for the sum of a complete ring in signed bytes.
+func validRate(bps float64) bool {
+	return bps >= 0 && bps < float64(math.MaxInt64)/ringSize*8
+}
+
+// consume decodes each second once, oldest first. A gap occupies a second
+// but contributes neither a measurement nor usage (including coverage).
+func (d *daemon) consume(h *dish.DishGetHistoryResponse, count, cur uint64, end time.Time) ingestResult {
+	if !fullHistory(h) || count == 0 || count > ringSize || count > cur {
 		return ingestResult{}
 	}
-	// A hostile response can carry NaN/Inf float32s: they would poison the
-	// ring, the day aggregates and every marshaled document (encoding/json
-	// refuses non-finite floats). Skip such samples entirely.
-	nonFinite := func(v float32) bool { return math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) }
-
-	real := false // at least one non-phantom sample consumed
-	var res ingestResult
-	// Oldest → newest so a phantom's carry source (the temporal predecessor)
-	// is always already written.
-	for i := count - 1; i >= 0; i-- {
-		g := newest - i
-		slot := ((g % ringSize) + ringSize) % ringSize
-		if nonFinite(lat[slot]) || nonFinite(down[slot]) || nonFinite(up[slot]) ||
-			nonFinite(drop[slot]) || (hasPow && nonFinite(pow[slot])) {
-			continue // hostile non-finite sample: never stored or aggregated
+	res := ingestResult{samples: int(count), usage: make([]usageSample, 0, count)}
+	for g := cur - count; g < cur; g++ {
+		slot := g % ringSize
+		for _, series := range d.arrays {
+			series[slot] = nil
 		}
-		phantom := drop[slot] < 1 && lat[slot] == 0
-		if phantom {
-			prev := ((g-1)%ringSize + ringSize) % ringSize
-			d.arrays[aLat][slot] = d.arrays[aLat][prev]
-			d.arrays[aDown][slot] = d.arrays[aDown][prev]
-			d.arrays[aUp][slot] = d.arrays[aUp][prev]
-			d.arrays[aPow][slot] = d.arrays[aPow][prev]
-			d.arrays[aDrop][slot] = pf(float64(drop[slot]), 2)
-			continue // phantom: no usage bytes
+		lat, drop := float64(h.PopPingLatencyMs[slot]), float64(h.PopPingDropRate[slot])
+		down, up := float64(h.DownlinkThroughputBps[slot]), float64(h.UplinkThroughputBps[slot])
+		// Firmware pads skipped seconds with a zero latency and no loss.
+		// A fully dropped ping, in contrast, can carry real traffic.
+		if !(drop >= 0 && drop <= 1 && lat >= 0 && lat <= math.MaxFloat32) ||
+			(drop < 1 && lat == 0) || !validRate(down) || !validRate(up) {
+			continue
 		}
-		if drop[slot] >= 1 {
-			d.arrays[aLat][slot] = nil // dropped ping
-		} else {
-			d.arrays[aLat][slot] = pf(float64(lat[slot]), 2)
+		if len(h.PowerIn) == ringSize {
+			power := float64(h.PowerIn[slot])
+			if power >= 0 && power <= math.MaxFloat32 {
+				d.arrays[aPow][slot] = &power
+			}
 		}
-		d.arrays[aDown][slot] = pf(float64(down[slot])/1e6, 2)
-		d.arrays[aUp][slot] = pf(float64(up[slot])/1e6, 2)
-		if hasPow {
-			d.arrays[aPow][slot] = pf(float64(pow[slot]), 1)
-		} else {
-			d.arrays[aPow][slot] = nil // powerIn absent on this hardware
+		if drop < 1 {
+			d.arrays[aLat][slot] = &lat
 		}
-		d.arrays[aDrop][slot] = pf(float64(drop[slot]), 2)
-		real = true
-		if now.Add(-time.Duration(newest-g) * time.Second).After(d.startWall) {
-			res.downBytes += int64(down[slot] / 8)
-			res.upBytes += int64(up[slot] / 8)
-		}
-		// Day store: only identity-verified dish samples ever reach this
-		// loop (ingest runs inside goodTick), and the link gate keeps the
-		// contract's off-network freeze explicit — parked elsewhere writes
-		// no day history, same rule as daily.json's counters.
-		if d.link.OnStarlink {
-			wall := now.Add(-time.Duration(newest-g) * time.Second)
-			d.feedSample(wall, *d.arrays[aDown][slot], *d.arrays[aUp][slot],
-				d.arrays[aLat][slot], float64(drop[slot]), d.arrays[aPow][slot])
-		}
+		downMbps, upMbps := down/1e6, up/1e6
+		d.arrays[aDown][slot], d.arrays[aUp][slot], d.arrays[aDrop][slot] = &downMbps, &upMbps, &drop
+		wall := end.Add(-time.Duration(cur-1-g) * time.Second)
+		res.usage = append(res.usage, usageSample{counter: g + 1, wall: wall, downBps: down, upBps: up})
 	}
-	d.takeLivePower(h, newest)
-	if real {
-		d.lastSampleWall = now // freshness anchor for typicalDownNow
+	if d.link.OnStarlink {
+		d.feedHistory(res.usage)
 	}
-	res.samples = count
 	d.hasHist = true
-	d.lastNewest = newest
+	d.lastNewest = int((cur - 1) % ringSize)
+	d.lastSampleWall = end
+	d.takeLivePower(h)
 	return res
 }
 
-// takeLivePower makes the live power figure follow one accepted history
-// answer whose samples have been applied — all of them in consume(), or
-// none because the cursor had not moved. An answer with the full powerIn
-// ring sets the figure to the ring's newest slot: the sample that answer
-// ended with, a phantom's carried from the one before it, so never a fake
-// 0 W. A 0 W sample sets 0, and nothing is published for it. A null slot
-// leaves the figure as it is: there is no reading in it. An answer without
-// the ring has nothing to take here; goodTick clears the figure for it.
-func (d *daemon) takeLivePower(h *dish.DishGetHistoryResponse, newest int) {
-	if len(h.GetPowerIn()) != ringSize {
+// A new answer without power telemetry withdraws the live reading even
+// when the cursor is unchanged. Never borrow power from an earlier slot.
+func (d *daemon) takeLivePower(h *dish.DishGetHistoryResponse) {
+	if !d.hasHist || len(h.GetPowerIn()) != ringSize {
 		return
 	}
-	newestSlot := ((newest % ringSize) + ringSize) % ringSize
-	if p := d.arrays[aPow][newestSlot]; p != nil {
-		d.lastPowerW = *p
+	if p := d.arrays[aPow][d.lastNewest]; p != nil {
+		d.lastPowerW = round(*p, 1)
 	}
 }
 
 func pf(v float64, n int) *float64 {
 	r := round(v, n)
 	return &r
-}
-
-// ---- dish-reported outages ----
-
-// maxOutageEntries bounds the dish-reported outage list kept from one
-// history answer: newestOutages keeps the newest this many at ingestion, and
-// observeDishOutages walks at most this many.
-const maxOutageEntries = 100
-
-func toOutages(list []*dish.DishOutage) []outage {
-	out := make([]outage, 0, len(list))
-	for _, o := range list {
-		out = append(out, outage{
-			Cause: o.GetCause().String(),
-			Start: o.GetStartTimestampNs() / 1e9,
-			DurS:  int64(math.Round(float64(o.GetDurationNs()) / 1e9)),
-		})
-	}
-	return out
-}
-
-// outageHeap is newestOutages' running "newest so far" set: a min-heap on the
-// start timestamp, so the root is always the oldest kept entry — the one a
-// newer delivered outage evicts.
-type outageHeap []*dish.DishOutage
-
-func (h outageHeap) Len() int { return len(h) }
-func (h outageHeap) Less(i, j int) bool {
-	return h[i].GetStartTimestampNs() < h[j].GetStartTimestampNs()
-}
-func (h outageHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *outageHeap) Push(x any)   { *h = append(*h, x.(*dish.DishOutage)) }
-func (h *outageHeap) Pop() any {
-	old := *h
-	x := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return x
-}
-
-// newestOutages keeps the newest n outages by start time, oldest first. It
-// does not lean on the dish's delivery order — the capture holds a single
-// outage, so there is no documented order an end-truncation could trust —
-// and it holds at most n entries: a list as long as the gRPC message limit
-// allows costs one pass and no allocation that grows with it.
-func newestOutages(list []*dish.DishOutage, n int) []*dish.DishOutage {
-	if len(list) <= n {
-		return list
-	}
-	h := make(outageHeap, n)
-	copy(h, list[:n])
-	heap.Init(&h)
-	for _, o := range list[n:] {
-		if o.GetStartTimestampNs() > h[0].GetStartTimestampNs() {
-			h[0] = o // newer than the oldest kept one: evict it
-			heap.Fix(&h, 0)
-		}
-	}
-	// Pops come out oldest first, straight into the head of the delivered
-	// slice (free by now), so the result reuses that backing array.
-	for i := 0; i < n; i++ {
-		list[i] = heap.Pop(&h).(*dish.DishOutage)
-	}
-	return list[:n]
-}
-
-// observeDishOutages fires outage_start for an outage the dish reports as
-// just beginning. Historical entries only prime the watermark. The freshness
-// window derives from the ingest gap (a ring skimmed every 60 s still
-// announces windows that open during the gap) but is capped: after hours
-// parked away, outages that started (and likely ended) long ago are recorded
-// silently instead of announced as new.
-func (d *daemon) observeDishOutages(list []*dish.DishOutage, now time.Time, gap time.Duration) {
-	if len(list) > maxOutageEntries {
-		list = list[:maxOutageEntries] // second guard: the tick path is already bounded
-	}
-	window := int64(gap.Seconds()) + 2
-	if window > int64(maxOutageAnnounceWindow.Seconds()) {
-		window = int64(maxOutageAnnounceWindow.Seconds())
-	}
-	for _, o := range list {
-		start := o.GetStartTimestampNs() / 1e9
-		// Future-dated starts can never announce and must not advance the
-		// watermark (a single far-future start would poison it forever).
-		nowS := now.Unix()
-		if nowS-start < 0 {
-			continue
-		}
-		if start <= d.maxDishOutageStart {
-			continue
-		}
-		// The watermark is attacker-advanceable, so it alone cannot gate
-		// announcements: reject starts outside the freshness window and
-		// rate-limit announcements so a rotating-start flapper cannot fork
-		// notify-send per tick.
-		fresh := gap > 0 && nowS-start <= window
-		if fresh && nowS-d.lastOutageAnnounce < outageReannounceS {
-			fresh = false
-		}
-		d.maxDishOutageStart = start
-		if fresh && d.openOutage == nil && d.warm {
-			cause := o.GetCause().String()
-			d.lastOutageAnnounce = nowS
-			d.openOutage = &outageTrack{cause: cause, start: start}
-			d.daily.Outages++
-			d.emit(event{Type: "outage_start", Cause: cause},
-				"Starlink offline", humanizeCause(cause))
-		}
-	}
 }
 
 // ---- transitions, alerts, hysteresis ----
@@ -793,40 +651,40 @@ func identifyDish(s *dish.DishGetStatusResponse) dishIdent {
 	}
 }
 
-// buildUsage is the usage block of both status builders: today's bytes, and
-// the lifetime's, which is the completed days plus today. daily.json's
-// allTime is the completed-days ledger and stops at the last local midnight,
-// so published alone it left All-time standing still all day and reading
-// below Today. The sum is made here, in bytes, and rounded once — a consumer
-// adding the two published figures would round each first (0.006 + 0.006 GB
-// reads 0.02 instead of 0.01) — and daily.json keeps its format.
-func (d *daemon) buildUsage() usageStats {
-	return usageStats{
-		DownGB:        round(float64(d.daily.DownBytes)/1e9, 2),
-		UpGB:          round(float64(d.daily.UpBytes)/1e9, 2),
-		AllTimeDownGB: round(float64(d.daily.AllTime.DownBytes+d.daily.DownBytes)/1e9, 2),
-		AllTimeUpGB:   round(float64(d.daily.AllTime.UpBytes+d.daily.UpBytes)/1e9, 2),
+func (d *daemon) sampleTs() int64 {
+	if d.lastSampleWall.IsZero() {
+		return 0
 	}
+	return d.lastSampleWall.Unix()
+}
+
+func (d *daemon) historyStats(now time.Time) (lat5mStats, drop15Stats) {
+	lat := latStats(d.arrays[aLat], d.lastNewest, sampleWindow(d.lastSampleWall, now, 300))
+	ratio, n := dropMean(d.arrays[aDrop], d.lastNewest, sampleWindow(d.lastSampleWall, now, ringSize))
+	return lat, drop15Stats{Ratio: ratio, Samples: n}
 }
 
 func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state, detail string) *statusFile {
 	di := s.GetDeviceInfo()
 	ident := identifyDish(s)
 	o := s.GetObstructionStats()
-	totalOut, countOut := outagesInWindow(d.lastOutages, now.Unix(), 15*60)
-	p50, p95, mean := latStats(d.arrays[aLat], 300)
+	lat, drop := d.historyStats(now)
+	var rows []outage
+	rows, drop.TotalOutageS, drop.Count15m = d.outageSummary(now)
 	// Power is published only when the dish meters it. Hardware that does
 	// not answers with no powerIn or with 0.0 W for every sample, which a
 	// running dish never draws: either way there is nothing to show, and
 	// a published 0 was read as a real "0.0 W" (#10).
 	var livePower *float64
-	if d.lastPowerW > 0 {
+	if d.lastPowerW > 0 && sampleWindow(d.lastSampleWall, now, 60) > 0 {
 		livePower = pf(d.lastPowerW, 1)
 	}
 
 	sf := &statusFile{
-		Ts: now.Unix(),
-		Ok: true,
+		WatchID: d.watchID, HistRevision: d.histRevision, Outages: rows,
+		Ts:       now.Unix(),
+		SampleTs: d.sampleTs(),
+		Ok:       true,
 		Dish: dishInfo{
 			ID:        ident.ID,
 			HW:        ident.HW,
@@ -838,7 +696,7 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 		},
 		State:       state,
 		StateDetail: detail,
-		Live: liveStats{
+		Live: &liveStats{
 			LatencyMs: round(float64(s.GetPopPingLatencyMs()), 1),
 			DownMbps:  round(float64(s.GetDownlinkThroughputBps())/1e6, 2),
 			UpMbps:    round(float64(s.GetUplinkThroughputBps())/1e6, 2),
@@ -846,17 +704,10 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 
 			TypicalDownMbps: typicalDownNow(&d.arrays, d.lastNewest, d.lastSampleWall, now),
 		},
-		Lat5m: lat5mStats{P50: p50, P95: p95, Mean: mean},
-		Drop15m: drop15Stats{
-			Ratio:        dropMean(d.arrays[aDrop], ringSize),
-			TotalOutageS: totalOut,
-			Count15m:     countOut,
-		},
-		Usage: d.buildUsage(),
-		Avail: availStats{
-			TodayPct:   pct(d.daily.OnlineS, d.daily.TotalS),
-			SessionPct: pct(d.sessionOnlineS, d.sessionS),
-		},
+		Lat5m:   lat,
+		Drop15m: drop,
+		Usage:   d.buildUsage(),
+		Avail:   d.availability(),
 		Obs: obsStats{
 			Fraction:        round(float64(o.GetFractionObstructed()), 5),
 			TimeObstructedS: int64(o.GetTimeObstructed() + 0.5),
@@ -884,18 +735,23 @@ func (d *daemon) buildStatus(now time.Time, s *dish.DishGetStatusResponse, state
 // buildStatusFail renders the contract's ok:false / OFFLINE shape, keeping
 // last-known dish identity and observations so widgets degrade gracefully.
 func (d *daemon) buildStatusFail(now time.Time, msg string) *statusFile {
+	lat, drop := d.historyStats(now)
+	var rows []outage
+	rows, drop.TotalOutageS, drop.Count15m = d.outageSummary(now)
 	sf := &statusFile{
-		Ts:     now.Unix(),
-		Ok:     false,
-		Error:  msg,
-		State:  "OFFLINE",
-		Alerts: []alert{},
-		Obs:    d.lastObs,
-		Drop15m: drop15Stats{
-			Ratio: dropMean(d.arrays[aDrop], ringSize),
-		},
+		WatchID: d.watchID, HistRevision: d.histRevision, Outages: rows,
+		Ts:       now.Unix(),
+		SampleTs: d.sampleTs(),
+		Ok:       false,
+		Error:    msg,
+		State:    "OFFLINE",
+		Alerts:   []alert{},
+		Obs:      d.lastObs,
+		Lat5m:    lat,
+		Drop15m:  drop,
 	}
-	if s := d.lastStatus; s != nil && s.GetDeviceInfo() != nil {
+	sf.Dish.ID = d.dishID
+	if s := d.lastStatus; s != nil && identifyDish(s).ID == d.dishID {
 		ident := identifyDish(s) // the same clipped identity the good ticks published
 		sf.Dish = dishInfo{
 			ID: ident.ID, HW: ident.HW, SW: ident.SW,
@@ -904,10 +760,7 @@ func (d *daemon) buildStatusFail(now time.Time, msg string) *statusFile {
 	}
 	sf.Dish.Dir = d.publishedDir() // set even before any answer: an adopted partition is being written
 	sf.Usage = d.buildUsage()      // the same lifetime as a good tick: offline is not a new day
-	sf.Avail = availStats{
-		TodayPct:   pct(d.daily.OnlineS, d.daily.TotalS),
-		SessionPct: pct(d.sessionOnlineS, d.sessionS),
-	}
+	sf.Avail = d.availability()
 	sf.Link = d.link
 	if geoPublishable(d.geo, now) {
 		g := d.geo
@@ -929,19 +782,17 @@ func ringHasPositive(a []*float64) bool {
 }
 
 // buildHist emits the ring time-ordered (oldest→newest, per CONTRACT): the
-// arrays are slot-indexed, so rotate around the newest sample's global index.
+// arrays are slot-indexed, so rotate around the newest sample's slot.
 func (d *daemon) buildHist(now time.Time) *histFile {
-	outs := make([]outage, len(d.lastOutages))
-	copy(outs, d.lastOutages)
-	sort.Slice(outs, func(i, j int) bool { return outs[i].Start > outs[j].Start })
-	if len(outs) > 20 {
-		outs = outs[:20]
-	}
-	rotated := func(a []*float64) []*float64 {
+	outs := d.dishRows(now, 20)
+	rotated := func(a []*float64, precision int) []*float64 {
 		out := make([]*float64, ringSize)
-		base := d.lastNewest - (ringSize - 1) // global index of the oldest sample
-		for k := 0; k < ringSize; k++ {
-			out[k] = a[((base+k)%ringSize+ringSize)%ringSize]
+		values := make([]float64, ringSize)
+		for k := range out {
+			if v := a[(d.lastNewest+1+k)%ringSize]; v != nil {
+				values[k] = round(*v, precision)
+				out[k] = &values[k]
+			}
 		}
 		return out
 	}
@@ -951,17 +802,18 @@ func (d *daemon) buildHist(now time.Time) *histFile {
 	// of zeros was drawn as a real 0 W trace (#10).
 	power := make([]*float64, ringSize)
 	if ringHasPositive(d.arrays[aPow]) {
-		power = rotated(d.arrays[aPow])
+		power = rotated(d.arrays[aPow], 1)
 	}
 	return &histFile{
-		Ts:        now.Unix(),
+		Ts:      d.sampleTs(),
+		WatchID: d.watchID, HistRevision: d.histRevision + 1,
 		N:         ringSize,
 		IntervalS: sampleIntervalS,
-		LatencyMs: rotated(d.arrays[aLat]),
-		DownMbps:  rotated(d.arrays[aDown]),
-		UpMbps:    rotated(d.arrays[aUp]),
+		LatencyMs: rotated(d.arrays[aLat], 2),
+		DownMbps:  rotated(d.arrays[aDown], 2),
+		UpMbps:    rotated(d.arrays[aUp], 2),
 		PowerW:    power,
-		DropRate:  rotated(d.arrays[aDrop]),
+		DropRate:  rotated(d.arrays[aDrop], 2),
 		Outages:   outs,
 		Map:       d.mapData,
 	}
@@ -1040,21 +892,51 @@ func toObsMap(m *dish.DishGetObstructionMapResponse) (*obsMap, string) {
 	}, ""
 }
 
-// pct is online/total as a percentage rounded to 2 decimals; 100 when empty.
-func pct(online, total int64) float64 {
+func pct(online, total float64) *float64 {
 	if total <= 0 {
-		return 100
+		return nil
 	}
-	return round(float64(online)/float64(total)*100, 2)
+	return pf(online/total*100, 2)
 }
 
-// outagesInWindow sums dish-reported outages starting within the window.
-func outagesInWindow(outs []outage, now, windowS int64) (total, count int64) {
-	for _, o := range outs {
-		if o.Start >= now-windowS {
-			count++
-			total += o.DurS
-		}
+func (d *daemon) availability() availStats {
+	return availStats{
+		TodayPct: pct(d.daily.OnlineS, d.daily.TotalS), TodayS: d.daily.TotalS,
+		SessionPct: pct(d.sessionOnlineS, d.sessionS), SessionS: d.sessionS,
 	}
-	return total, count
+}
+
+func observationGap(now, last time.Time) bool {
+	elapsed := now.Sub(last)
+	wall := now.Round(0).Sub(last.Round(0))
+	return elapsed < 0 || elapsed > maxBookedDt || wall < 0 || wall > maxBookedDt ||
+		(wall-elapsed).Abs() > time.Second
+}
+
+func (d *daemon) checkObservationGap(now time.Time) {
+	if !d.observedAt.IsZero() && observationGap(now, d.observedAt) {
+		d.invalidateNetwork(observationLost)
+	}
+}
+
+// The daily ledger has already rolled forward. Retain only this local
+// day's share there; the session spans the entire observed interval.
+func (d *daemon) bookAvailability(now time.Time, online bool) {
+	if d.observedAt.IsZero() {
+		return
+	}
+	dt := now.Sub(d.observedAt).Seconds()
+	d.sessionS += dt
+	if online {
+		d.sessionOnlineS += dt
+	}
+	if d.daily.Date != now.Format(time.DateOnly) {
+		return
+	}
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	today := min(dt, now.Sub(midnight).Seconds())
+	d.daily.TotalS += today
+	if online {
+		d.daily.OnlineS += today
+	}
 }

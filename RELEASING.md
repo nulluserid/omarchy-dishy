@@ -35,7 +35,7 @@ Prepare the release tree on the feature branch before merge:
 
 ### Mandatory pre-submission gate
 
-Build tools: exact Go from `backend/go.mod`, `jq`, `protoc` (CI pins 36.1),
+Build tools: exact Go from `backend/go.mod`, Node.js, `jq`, `protoc` (CI pins 36.1),
 `protoc-gen-go@v1.36.12`, `protoc-gen-go-grpc@v1.6.2`, and
 `govulncheck@v1.9.0`. Install Go tools explicitly with `go install` at those
 versions. Run:
@@ -54,6 +54,44 @@ vulnerability database. Scanner errors and findings fail the gate; text mode is
 intentional because JSON/SARIF output does not fail on findings. An offline
 `GOVULNDB=file:///...` snapshot is for isolated local verification only, not a
 substitute for CI's live advisory check before submission.
+
+The gate checks the JSON results of the single uncached `go test -race` run
+across all packages. It requires an explicit pass in `starlinkd` for
+`TestWireCadence` and each case: `idle`, `active`, `bursty-active` and
+`bursty-mixed`. It also checks the captured dish data, ring wrap, invalid
+samples, time windows, restart of a partial minute and repeated local hours.
+
+Usage tests check bytes and measured seconds against raw samples, including
+zero traffic, gaps, invalid values and counter resets. They cover first
+adoption, dish switches and recovery after 90 seconds and five hours. All-time
+must include Today and round only once. The midnight tests split samples
+across local dates after both 23-hour and 25-hour days.
+`TestUsageStalledAcrossMidnight` checks that when history advances much
+less than the elapsed time, the gap stays unknown instead of shifting
+yesterday's traffic into Today.
+
+The gate runs `node backend/test-coverage.mjs` against `Model.js` using
+only Node built-ins. It checks Today and All-time for a normal 60-second
+delay, a 90-minute gap and recovery after five hours. At most 15 minutes
+can remain pending. If `usage.frozenAt` confirms the cursor stayed frozen
+through the poll, all 90 minutes are unknown. Today never includes time
+before local midnight.
+
+The gate also checks per-dish migration, unreadable ledgers, failed writes
+and concurrent writers. **Clear prior days** must preserve Today even when
+history arrives late, reject stale requests and report success over the
+control socket only after saving the reset.
+
+Outage tests check GPS and Unix timestamps, count overlapping seconds once
+in the 15-minute window and verify the merged 24-hour list across restarts.
+Local outage durations and availability count only observed time, including
+across midnight. With no observations, availability must be unknown. Identity
+tests check that pending dish switches and stale network lookups cannot
+attribute history or downtime to the wrong dish.
+
+A missing, skipped or failed case blocks release even if the parent passes.
+When adding or renaming a math regression, update the required names in
+`verify_math_tests` in `backend/verify-release.sh` in the same change.
 
 The Release gate workflow runs on PRs, main pushes, manual requests, and a daily
 schedule. Watch scheduled failures: a previously clean binary can acquire newly

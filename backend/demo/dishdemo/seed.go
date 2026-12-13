@@ -16,9 +16,7 @@ import (
 
 const dayMinutesPerDay = 1440
 
-// The file shapes below mirror starlinkd's (backend/day.go,
-// backend/persist.go), so the daemon loads the seed as its own earlier work;
-// its first tick rewrites every file in its own words.
+// The file shapes below mirror starlinkd's per-dish files.
 
 type dayMinute struct {
 	DownTyp float64 `json:"downTyp,omitempty"` // typical active downlink, Mbps
@@ -35,20 +33,50 @@ type dayFile struct {
 	Minutes []dayMinute `json:"minutes"`
 }
 
-type dailyAllTime struct {
-	DownBytes int64 `json:"downBytes"`
-	UpBytes   int64 `json:"upBytes"`
+type usage struct {
+	DownBytes int64      `json:"downBytes"`
+	UpBytes   int64      `json:"upBytes"`
+	ObservedS int64      `json:"observedS,omitempty"`
+	Carry     usageCarry `json:"carry,omitzero"`
+}
+
+type usageCarry struct {
+	Down float64 `json:"down"`
+	Up   float64 `json:"up"`
+}
+
+type checkpoint struct {
+	Counter    uint64 `json:"counter"`
+	Ts         int64  `json:"ts"`
+	Boot       int32  `json:"boot"`
+	Uptime     uint64 `json:"uptime"`
+	HaveUptime bool   `json:"haveUptime"`
 }
 
 type dailyFile struct {
-	Date      string       `json:"date"`
-	DownBytes int64        `json:"downBytes"`
-	UpBytes   int64        `json:"upBytes"`
-	OnlineS   int64        `json:"onlineS"`
-	TotalS    int64        `json:"totalS"`
-	Outages   int64        `json:"outages"`
-	LastSeen  int64        `json:"lastSeen,omitempty"`
-	AllTime   dailyAllTime `json:"allTime"`
+	usage
+	Date       string      `json:"date"`
+	OnlineS    int64       `json:"onlineS"`
+	TotalS     int64       `json:"totalS"`
+	Outages    int64       `json:"outages"`
+	LastSeen   int64       `json:"lastSeen"`
+	AllTime    usage       `json:"allTime"`
+	Version    int         `json:"version,omitempty"`
+	Since      int64       `json:"since,omitempty"`
+	Cutoff     int64       `json:"cutoff,omitempty"`
+	Checkpoint *checkpoint `json:"checkpoint,omitempty"`
+}
+
+type recentOutages struct {
+	DishID string     `json:"dishId"`
+	Dish   []incident `json:"dish"`
+	Local  []incident `json:"local"`
+}
+
+type incident struct {
+	StartNS int64  `json:"startNs"`
+	EndNS   int64  `json:"endNs"`
+	Cause   string `json:"cause"`
 }
 
 // daemonConfig is the daemon's config.json (backend/control.go).
@@ -67,11 +95,11 @@ type event struct {
 
 // runSeed writes what a starlinkd that had been running since yesterday
 // would have by now: yesterday's whole day and today's minute history so
-// far, the dish's counters, the events of today's outages and a config.json
+// far, the dish's counters, recent events and a config.json
 // whose target is this fake dish. dir must be empty — a real daemon's state
 // directory never is.
-func runSeed(dir, name, target string) error {
-	d, err := newFakeDish(name, time.Now())
+func runSeed(dir, name, target string, now time.Time, legacy bool) error {
+	d, err := newFakeDish(name, now)
 	if err != nil {
 		return err
 	}
@@ -82,40 +110,14 @@ func runSeed(dir, name, target string) error {
 		return err
 	}
 
-	now := time.Now()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	yesterday := midnight.AddDate(0, 0, -1)
-	date := now.Format("2006-01-02")
-	// The daemon's first tick backfills the newest 900 s from the dish's ring
-	// and skips samples at or before lastTs (CONTRACT.md "day-*.json"), and
-	// it books no bytes for samples older than itself. So the seed stops one
-	// ring-length short of now and leaves that stretch to the backfill — but
-	// counts its bytes, which the daemon will not.
-	m0 := now.Truncate(time.Minute).Add(-14 * time.Minute)
-	df := dayFile{
-		Date:    date,
-		LastTs:  max(m0.Unix()-1, midnight.Unix()-1),
-		Minutes: make([]dayMinute, dayMinutesPerDay),
-	}
-	populated, downBytes, upBytes := d.seedMinutes(&df, midnight, m0)
-	for sec := max(m0.Unix(), midnight.Unix()); sec <= now.Unix(); sec++ {
-		s := d.sample(sec, false)
-		downBytes += int64(s.downBps / 8)
-		upBytes += int64(s.upBps / 8)
-	}
-	// Yesterday is whole, so the panel's last-24-hours chart is a full
-	// window at any hour of the day. The daemon itself never loads it — it
-	// reads today's file — and yesterday's bytes are not today's: they are
-	// inside the all-time constant below with every other completed day.
-	ydf := dayFile{
-		Date:    yesterday.Format("2006-01-02"),
-		LastTs:  midnight.Unix() - 1,
-		Minutes: make([]dayMinute, dayMinutesPerDay),
-	}
-	d.seedMinutes(&ydf, yesterday, midnight)
+	ydf, prior := d.seedDay(yesterday, midnight.Unix())
+	df, todayUsage := d.seedDay(midnight, now.Unix()+1)
 
 	var outages, offline int64
 	var events []event
+	recent := recentOutages{DishID: dishID}
 	today := func(start, end time.Time) int64 { // seconds of [start, end) inside today so far
 		if start.Before(midnight) {
 			start = midnight
@@ -125,36 +127,64 @@ func runSeed(dir, name, target string) error {
 		}
 		return max(0, int64(end.Sub(start).Seconds()))
 	}
+	// The scenario and outages.json both keep each source oldest first.
 	for _, o := range d.sc.outages {
 		start, end := d.anchor.Add(-o.ago), d.anchor.Add(-o.ago).Add(o.dur)
+		if !legacy && end.After(now.Add(-24*time.Hour)) {
+			recent.Dish = append(recent.Dish, incident{
+				StartNS: start.UnixNano(), EndNS: end.UnixNano(), Cause: o.cause.String(),
+			})
+		}
 		if secs := today(start, end); secs > 0 {
-			outages++
 			offline += secs
 			if !start.Before(midnight) {
-				events = append(events, event{Ts: start.Unix(), Type: "outage_start", Cause: o.cause.String()})
+				outages++
+				if legacy {
+					events = append(events, event{Ts: start.Unix(), Type: "outage_start", Cause: o.cause.String()})
+				}
 			}
-			if !end.After(now) {
+			if legacy && !end.After(now) {
 				events = append(events, event{Ts: end.Unix(), Type: "outage_end", Cause: o.cause.String(), DurS: int64(o.dur / time.Second)})
 			}
 		}
 	}
+	if name == "busy" && !legacy {
+		// A local loss of contact with no corresponding dish outage. The
+		// missed samples were recovered from history on reconnect.
+		start := d.anchor.Add(-90 * time.Minute)
+		end := start.Add(25 * time.Second)
+		recent.Local = append(recent.Local, incident{
+			StartNS: start.UnixNano(), EndNS: end.UnixNano(), Cause: "UNREACHABLE",
+		})
+		if !start.Before(midnight) {
+			outages++
+		}
+		offline += today(start, end)
+	}
 	if !d.downSince.IsZero() {
 		// Searching is not an outage in the daemon's book, only time offline.
 		offline += today(d.downSince, now)
-		events = append(events, event{Ts: d.downSince.Unix(), Type: "state_change", From: "ONLINE", To: "SEARCHING"})
-	}
-	var buf bytes.Buffer
-	for _, ev := range events {
-		if err := json.NewEncoder(&buf).Encode(ev); err != nil {
-			return err
+		if legacy {
+			events = append(events, event{Ts: d.downSince.Unix(), Type: "state_change", From: "ONLINE", To: "SEARCHING"})
 		}
 	}
 
 	totalS := int64(now.Sub(midnight).Seconds())
 	daily := dailyFile{
-		Date: date, DownBytes: downBytes, UpBytes: upBytes,
+		Date: df.Date, usage: todayUsage, AllTime: prior,
 		OnlineS: totalS - offline, TotalS: totalS, Outages: outages, LastSeen: now.Unix(),
-		AllTime: dailyAllTime{DownBytes: 1_931_274_000_000, UpBytes: 121_330_000_000},
+	}
+	if legacy {
+		// Only the old integer byte buckets, with no correction marker.
+		daily.usage = usage{DownBytes: todayUsage.DownBytes, UpBytes: todayUsage.UpBytes}
+		daily.AllTime = usage{DownBytes: prior.DownBytes, UpBytes: prior.UpBytes}
+	} else {
+		daily.Version = 2
+		daily.Since = yesterday.Unix()
+		daily.Cutoff = daily.Since - 1 // exclusive; include yesterday's midnight sample
+		daily.Checkpoint = &checkpoint{
+			Counter: d.current(now), Ts: now.Unix(), Boot: bootcount, Uptime: d.current(now), HaveUptime: true,
+		}
 	}
 
 	part := filepath.Join(dir, "dishes", dishDirName(dishID))
@@ -177,7 +207,7 @@ func runSeed(dir, name, target string) error {
 	if err := put(filepath.Join(part, "daily.json"), daily); err != nil {
 		return err
 	}
-	if err := put(filepath.Join(part, dayFileName(date)), df); err != nil {
+	if err := put(filepath.Join(part, dayFileName(df.Date)), df); err != nil {
 		return err
 	}
 	if err := put(filepath.Join(part, dayFileName(ydf.Date)), ydf); err != nil {
@@ -189,16 +219,27 @@ func runSeed(dir, name, target string) error {
 	if err := put(filepath.Join(dir, "config.json"), daemonConfig{Target: target}); err != nil {
 		return err
 	}
-	if err := writePrivate(filepath.Join(dir, "events.jsonl"), buf.Bytes()); err != nil {
+	if legacy {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		for _, ev := range events {
+			if err := enc.Encode(ev); err != nil {
+				return err
+			}
+		}
+		if err := writePrivate(filepath.Join(dir, "events.jsonl"), buf.Bytes()); err != nil {
+			return err
+		}
+	} else if err := put(filepath.Join(part, "outages.json"), recent); err != nil {
 		return err
 	}
 
-	avail := 100.0
+	avail := "unknown"
 	if totalS > 0 {
-		avail = 100 * float64(daily.OnlineS) / float64(totalS)
+		avail = fmt.Sprintf("%.2f%%", 100*float64(daily.OnlineS)/float64(totalS))
 	}
-	_, err = fmt.Printf("seeded %s (%s): %d minutes of today and all of yesterday, down %.1f GB up %.1f GB, availability %.2f%%, %d outages\n",
-		part, name, populated, float64(downBytes)/1e9, float64(upBytes)/1e9, avail, outages)
+	_, err = fmt.Printf("seeded %s (%s, ledger v%d): today %d B down / %d B up (%d s covered), prior %d B down / %d B up, availability %s, %d scoped events\n",
+		part, name, daily.Version, daily.DownBytes, daily.UpBytes, daily.ObservedS, prior.DownBytes, prior.UpBytes, avail, len(recent.Dish)+len(recent.Local))
 	return err
 }
 
@@ -238,17 +279,22 @@ func active(min time.Time) bool {
 		unit(mix(int64(m), saltRun)) < 0.5
 }
 
-// seedMinutes aggregates the whole minutes from start (inclusive) up to end
-// (exclusive) into df the way the daemon's day store does, and returns how
-// many there were and the bytes they carried.
-func (d *fakeDish) seedMinutes(df *dayFile, start, end time.Time) (minutes, downBytes, upBytes int64) {
-	for min := start; min.Before(end); min = min.Add(time.Minute) {
-		idle := !active(min)
+// seedDay sums the raw wire samples in [start,end), including idle traffic,
+// measured zeros and the open minute. The chart holds only whole minutes;
+// the daemon can rebuild the open one from history on its first fetch.
+func (d *fakeDish) seedDay(start time.Time, end int64) (dayFile, usage) {
+	df := dayFile{
+		Date:    start.Format(time.DateOnly),
+		LastTs:  start.Unix() - 1,
+		Minutes: make([]dayMinute, dayMinutesPerDay),
+	}
+	var downBits, upBits float64
+	for minute := start; minute.Unix() < end; minute = minute.Add(time.Minute) {
 		var downs, ups, pings, drops, pows []float64
-		for sec := min.Unix(); sec < min.Unix()+60; sec++ {
-			s := d.sample(sec, idle)
-			downBytes += int64(s.downBps / 8)
-			upBytes += int64(s.upBps / 8)
+		for sec := minute.Unix(); sec < min(end, minute.Unix()+60); sec++ {
+			s := d.sample(sec)
+			downBits += float64(s.downBps)
+			upBits += float64(s.upBps)
 			// The daemon rounds each sample before it aggregates; same here.
 			downs = append(downs, round(float64(s.downBps)/1e6, 2))
 			ups = append(ups, round(float64(s.upBps)/1e6, 2))
@@ -258,10 +304,22 @@ func (d *fakeDish) seedMinutes(df *dayFile, start, end time.Time) (minutes, down
 				pings = append(pings, round(float64(s.latMs), 2))
 			}
 		}
-		df.Minutes[min.Hour()*60+min.Minute()] = aggregate(downs, ups, pings, drops, pows)
-		minutes++
+		if len(downs) == 60 {
+			i := minute.Hour()*60 + minute.Minute()
+			if df.Minutes[i].N > 0 {
+				df.Minutes[i] = dayMinute{} // ambiguous repeated hour
+			} else {
+				df.Minutes[i] = aggregate(downs, ups, pings, drops, pows)
+			}
+			df.LastTs = minute.Unix() + 59
+		}
 	}
-	return minutes, downBytes, upBytes
+	down, downFrac := math.Modf(downBits / 8)
+	up, upFrac := math.Modf(upBits / 8)
+	return df, usage{
+		DownBytes: int64(down), UpBytes: int64(up), Carry: usageCarry{Down: downFrac, Up: upFrac},
+		ObservedS: end - start.Unix(),
+	}
 }
 
 // aggregate folds one minute the way the daemon's finalizeMinute does: an

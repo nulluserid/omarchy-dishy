@@ -18,12 +18,11 @@ import (
 	dish "starlinkd/gen/spacex_api/device/dish"
 )
 
-// t0 is a fixed reference "now" for ingest tests (usage gating compares
-// sample wall times against the daemon's startWall).
+// t0 is a fixed reference "now" for ingest tests.
 var t0 = time.Unix(1790000000, 0)
 
 // mkHist builds a full 900-sample history response whose slot values cycle
-// through the given latencies/drop rates; throughput is a constant 8000 B/s
+// through the given latencies/drop rates; throughput is a constant 8000 bits/s
 // per sample (1000 bytes/s).
 func mkHist(cur uint64, lat []float32, drop []float32) *dish.DishGetHistoryResponse {
 	h := &dish.DishGetHistoryResponse{Current: cur}
@@ -44,20 +43,24 @@ func mkHist(cur uint64, lat []float32, drop []float32) *dish.DishGetHistoryRespo
 
 func TestIngestFirstTick(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	h := mkHist(5, []float32{20}, []float32{0})
 	res := d.ingest(h, 100, true, t0)
-	if res.samples != ringSize {
-		t.Fatalf("first ingest samples = %d, want %d", res.samples, ringSize)
+	if res.samples != 5 || len(res.usage) != 5 {
+		t.Fatalf("first ingest samples = %d, usage = %d, want 5 each", res.samples, len(res.usage))
 	}
-	for _, slot := range []int{0, 5, 899} {
+	for _, slot := range []int{0, 4} {
 		if d.arrays[aLat][slot] == nil || *d.arrays[aLat][slot] != 20 {
 			t.Errorf("latency slot %d = %v, want 20", slot, d.arrays[aLat][slot])
 		}
 	}
-	// 900 samples * 8000 B/s / 8 = 900000 bytes.
-	if res.downBytes != 900000 || res.upBytes != 90000 {
-		t.Errorf("bytes = %d/%d, want 900000/90000", res.downBytes, res.upBytes)
+	if d.arrays[aLat][5] != nil || d.arrays[aLat][899] != nil {
+		t.Fatal("unwritten slots populated")
+	}
+	for i, s := range res.usage {
+		if s.counter != uint64(i+1) || !s.wall.Equal(t0.Add(time.Duration(i-4)*time.Second)) ||
+			s.downBps != 8000 || s.upBps != 800 {
+			t.Errorf("sample %d = %+v, want 8000/800 bits/s in sequence", i, s)
+		}
 	}
 	if d.prevCur != 5 || !d.sampled {
 		t.Errorf("cursor state = %d, %v", d.prevCur, d.sampled)
@@ -70,12 +73,16 @@ func TestIngestFirstTick(t *testing.T) {
 
 func TestIngestWrap(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	d.ingest(mkHist(ringSize-1, []float32{20}, []float32{0}), 100, true, t0)
-	// Cursor wraps 899 -> 0: exactly one new sample in slot 0.
-	res := d.ingest(mkHist(0, []float32{30}, []float32{0}), 110, true, t0)
-	if res.samples != 1 {
-		t.Fatalf("wrap samples = %d, want 1", res.samples)
+	for i, cur := range []uint64{900, 901} {
+		wall := t0.Add(time.Duration(i+1) * time.Second)
+		res := d.ingest(mkHist(cur, []float32{30}, []float32{0}), 101+uint64(i), true, wall)
+		if res.samples != 1 || len(res.usage) != 1 || res.usage[0].counter != cur || !res.usage[0].wall.Equal(wall) {
+			t.Fatalf("counter %d: %+v, want one new second at %v", cur, res, wall)
+		}
+		if d.lastNewest != int((cur-1)%ringSize) {
+			t.Fatalf("counter %d: newest slot %d", cur, d.lastNewest)
+		}
 	}
 	if v := d.arrays[aLat][0]; v == nil || *v != 30 {
 		t.Errorf("slot 0 latency = %v, want 30", v)
@@ -87,57 +94,56 @@ func TestIngestWrap(t *testing.T) {
 
 func TestIngestForwardDelta(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	d.ingest(mkHist(1, []float32{20}, []float32{0}), 100, true, t0)
-	res := d.ingest(mkHist(3, []float32{40}, []float32{0}), 102, true, t0)
+	res := d.ingest(mkHist(3, []float32{40}, []float32{0}), 102, true, t0.Add(2*time.Second))
 	if res.samples != 2 {
 		t.Fatalf("delta samples = %d, want 2", res.samples)
 	}
-	for _, slot := range []int{2, 3} {
+	for _, slot := range []int{1, 2} {
 		if v := d.arrays[aLat][slot]; v == nil || *v != 40 {
 			t.Errorf("slot %d latency = %v, want 40", slot, v)
 		}
 	}
-	if v := d.arrays[aLat][1]; v == nil || *v != 20 {
-		t.Errorf("slot 1 latency = %v, want untouched 20", v)
+	if v := d.arrays[aLat][0]; v == nil || *v != 20 {
+		t.Errorf("slot 0 latency = %v, want untouched 20", v)
 	}
 }
 
 func TestIngestRebootReset(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	d.ingest(mkHist(850, []float32{20}, []float32{0}), 1000, true, t0)
 	// Cursor goes backwards AND dish uptime regressed: reboot.
-	res := d.ingest(mkHist(100, []float32{50}, []float32{0}), 500, true, t0)
-	if res.samples != ringSize {
-		t.Fatalf("reboot samples = %d, want %d", res.samples, ringSize)
+	res := d.ingest(mkHist(100, []float32{50}, []float32{0}), 500, true, t0.Add(600*time.Second))
+	if res.samples != 100 {
+		t.Fatalf("reboot samples = %d, want 100", res.samples)
 	}
 	if d.prevCur != 100 {
 		t.Errorf("prevCur = %d, want 100", d.prevCur)
 	}
-	// The old ring contents must be gone: slot 850 now holds new data.
-	if v := d.arrays[aLat][850]; v == nil || *v != 50 {
-		t.Errorf("slot 850 after reboot = %v, want 50 (ring was reset)", v)
+	if d.arrays[aLat][849] != nil || d.arrays[aLat][100] != nil {
+		t.Fatal("reboot retained old samples")
 	}
-	if v := d.arrays[aLat][100]; v == nil || *v != 50 {
-		t.Errorf("slot 100 after reboot = %v, want 50", v)
+	if v := d.arrays[aLat][99]; v == nil || *v != 50 {
+		t.Errorf("slot 99 after reboot = %v, want 50", v)
 	}
 }
 
 func TestIngestBackwardsWithoutUptimeRegression(t *testing.T) {
-	// cur < prev but uptime increased: normal ring wrap, not a reboot.
+	// The exclusive counter went backwards with no evidence of a reboot.
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	d.ingest(mkHist(850, []float32{20}, []float32{0}), 1000, true, t0)
 	res := d.ingest(mkHist(100, []float32{50}, []float32{0}), 2000, true, t0)
-	if res.samples != ringSize-850+100 {
-		t.Errorf("wrap-after-850 samples = %d, want %d", res.samples, ringSize-850+100)
+	if res.samples != 0 || len(res.usage) != 0 || d.sampleTs() != 0 || d.lastPowerW != 0 {
+		t.Fatalf("regression replayed samples: %+v", res)
+	}
+	res = d.ingest(mkHist(101, []float32{50}, []float32{0}), 2001, true, t0.Add(time.Second))
+	if len(res.usage) != 1 || res.usage[0].counter != 101 {
+		t.Fatalf("first delta after baseline: %+v", res)
 	}
 }
 
 func TestIngestClamp(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	d.ingest(mkHist(0, []float32{20}, []float32{0}), 100, true, t0)
 	// Jumped 950 samples ahead: clamp to a full ring re-read.
 	res := d.ingest(mkHist(950, []float32{60}, []float32{0}), 1200, true, t0)
@@ -151,7 +157,6 @@ func TestIngestClamp(t *testing.T) {
 
 func TestDroppedPingLatencyNil(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	drop := make([]float32, ringSize)
 	drop[7] = 1
 	d.ingest(mkHist(899, []float32{20}, drop), 100, true, t0)
@@ -168,7 +173,6 @@ func TestDroppedPingLatencyNil(t *testing.T) {
 
 func TestIngestWithoutPowerIn(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	h := mkHist(10, []float32{20}, []float32{0})
 	h.PowerIn = nil // hardware without power telemetry
 	d.ingest(h, 100, true, t0)
@@ -179,19 +183,14 @@ func TestIngestWithoutPowerIn(t *testing.T) {
 	}
 }
 
-func TestToOutages(t *testing.T) {
-	// Values from testdata/history.real.json; durS rounds per hist.sample.json.
-	got := toOutages([]*dish.DishOutage{{
-		Cause:            dish.DishOutage_BOOTING,
-		StartTimestampNs: 1476462774083980407,
-		DurationNs:       112576137083,
-	}})
-	if len(got) != 1 {
-		t.Fatalf("toOutages len = %d", len(got))
-	}
-	o := got[0]
-	if o.Cause != "BOOTING" || o.Start != 1476462774 || o.DurS != 113 {
-		t.Errorf("outage = %+v, want {BOOTING 1476462774 113}", o)
+func TestDishOutageStartUnix(t *testing.T) {
+	// Values from testdata/history.real.json. Keep the subsecond start.
+	const unix = 1792427556083980407
+	now := time.Unix(0, unix).Add(time.Minute)
+	for _, raw := range []int64{1476462774083980407, unix} {
+		if got, ok := dishOutageStartUnix(raw, 112576137083, now); !ok || got != unix {
+			t.Errorf("start %d = %d, %t; want %d", raw, got, ok, unix)
+		}
 	}
 }
 
@@ -213,7 +212,7 @@ func TestObserveDishOutages(t *testing.T) {
 	if d.openOutage != nil {
 		t.Fatal("historical outage opened a track")
 	}
-	if d.maxDishOutageStart != now.Unix()-3600 {
+	if d.maxDishOutageStart != (now.Unix()-3600)*1e9 {
 		t.Fatalf("watermark = %d", d.maxDishOutageStart)
 	}
 	// Fresh outage begins now: opens a track.
@@ -232,28 +231,35 @@ func TestObserveDishOutages(t *testing.T) {
 }
 
 func TestUsageGateRestart(t *testing.T) {
-	// Daemon B "restarted" 1.5s ago: the full ring is consumed for graphs,
-	// but only samples newer than startWall count toward usage.
-	b := newDaemon(config{}, nil)
-	b.startWall = t0.Add(-time.Hour)
-	b.startWall = t0.Add(-1500 * time.Millisecond)
-	res := b.ingest(mkHist(899, []float32{20}, []float32{0}), 5000, true, t0)
-	if res.samples != ringSize {
-		t.Fatalf("restart ingest samples = %d, want %d", res.samples, ringSize)
+	// Rebuild the entire chart, but book only the two seconds after the
+	// saved checkpoint, even though both predate the restarted process.
+	dir, c := t.TempDir(), mkStub()
+	a := testLedger(dir, c)
+	usageTick(a, usageNoon.Add(-2*time.Second), 898, true)
+	checkUsage(t, a, 0, 0, 0)
+	b := testLedger(dir, c)
+	now := usageNoon.Add(500 * time.Millisecond)
+	b.adoptLastDish(now)
+	usageTick(b, now, 900, true)
+	checkUsage(t, b, 2000, 200, 2)
+	lat := b.buildHist(now).LatencyMs
+	if len(lat) != ringSize {
+		t.Fatalf("restart chart has %d samples, want %d", len(lat), ringSize)
 	}
-	// Samples at global 898 (t0-1s) and 899 (t0) postdate startWall: 2 × 1000
-	// bytes down, 2 × 100 up. Everything older is the pre-restart overlap.
-	if res.downBytes != 2000 || res.upBytes != 200 {
-		t.Errorf("gated bytes = %d/%d, want 2000/200", res.downBytes, res.upBytes)
+	for i, v := range lat {
+		if v == nil || *v != 20 {
+			t.Fatalf("restart chart missing sample %d", i)
+		}
 	}
+	usageTick(b, now.Add(time.Second), 900, true)
+	checkUsage(t, b, 2000, 200, 2)
 }
 
 func TestHistTimeOrder(t *testing.T) {
 	// buildHist must emit oldest→newest regardless of where the cursor sits
 	// in the ring (slots are ring-indexed; output is time-rotated).
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
-	h := &dish.DishGetHistoryResponse{Current: 5}
+	h := &dish.DishGetHistoryResponse{Current: 906}
 	h.PopPingLatencyMs = make([]float32, ringSize)
 	h.PopPingDropRate = make([]float32, ringSize)
 	h.DownlinkThroughputBps = make([]float32, ringSize)
@@ -279,13 +285,11 @@ func TestHistTimeOrder(t *testing.T) {
 	}
 }
 
-func TestPhantomForwardFill(t *testing.T) {
+func TestPhantomGaps(t *testing.T) {
 	// Firmware 2026.09.24+ alternates real samples with zeroed phantoms
-	// (dropRate 0, latency 0). Phantoms must carry the previous real sample
-	// forward and contribute no usage bytes.
+	// (dropRate 0, latency 0). They are gaps, including for coverage.
 	d := newDaemon(config{}, nil)
-	d.startWall = t0.Add(-time.Hour)
-	h := &dish.DishGetHistoryResponse{Current: 5}
+	h := &dish.DishGetHistoryResponse{Current: 906}
 	h.PopPingLatencyMs = make([]float32, ringSize)
 	h.PopPingDropRate = make([]float32, ringSize)
 	h.DownlinkThroughputBps = make([]float32, ringSize)
@@ -306,28 +310,28 @@ func TestPhantomForwardFill(t *testing.T) {
 		t.Fatalf("samples = %d, want %d", res.samples, ringSize)
 	}
 	// Only the real half contributes bytes: 450 × 1000 B down, 450 × 100 up.
-	if res.downBytes != 450000 || res.upBytes != 45000 {
-		t.Errorf("bytes = %d/%d, want 450000/45000", res.downBytes, res.upBytes)
+	if len(res.usage) != 450 {
+		t.Fatalf("coverage = %d, want 450", len(res.usage))
 	}
-	for k, v := range d.arrays[aLat] {
-		if v == nil || *v == 0 {
-			t.Fatalf("latency slot %d = %v, want carried real value", k, v)
+	var booked dailyFile
+	for i, s := range res.usage {
+		if s.counter != uint64(7+2*i) || s.downBps != 8000 || s.upBps != 800 {
+			t.Fatalf("unexpected real sample %d: %+v", i, s)
 		}
+		booked.book(s, false)
 	}
-	for k, v := range d.arrays[aPow] {
-		if v == nil || *v != 30 {
-			t.Fatalf("power slot %d = %v, want carried 30", k, v)
-		}
+	if booked.DownBytes != 450000 || booked.UpBytes != 45000 || booked.ObservedS != 450 {
+		t.Errorf("booked = %+v, want 450000/45000 bytes over 450 seconds", booked)
 	}
-	// Newest slot (5, odd → phantom) must not surface a fake 0 W.
-	if d.lastPowerW != 30 {
-		t.Errorf("lastPowerW = %v, want 30", d.lastPowerW)
+	if d.lastPowerW != 0 {
+		t.Errorf("phantom carried power %v", d.lastPowerW)
 	}
-	// Emitted series stay time-ordered and gap-free.
 	hf := d.buildHist(t0)
-	for k, v := range hf.LatencyMs {
-		if v == nil || *v != 20 {
-			t.Fatalf("emitted latency[%d] = %v, want 20", k, v)
+	for _, series := range [][]*float64{hf.LatencyMs, hf.DownMbps, hf.UpMbps, hf.DropRate, hf.PowerW} {
+		for k, v := range series {
+			if (v == nil) != (k%2 == 1) {
+				t.Fatalf("unexpected validity at %d", k)
+			}
 		}
 	}
 }
@@ -363,7 +367,6 @@ func TestUsageAllTimeIncludesToday(t *testing.T) {
 			idleHistInterval: time.Minute, mapInterval: time.Minute,
 			geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 		}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, true, 2*time.Second)
 		// The second tick, 101 s later, books its 100-sample ring delta: a
 		// sample counts only once its wall time postdates the start, so the
@@ -492,20 +495,20 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		{"metered", func(*dish.DishGetHistoryResponse) {}, 13.5, 0, 0, -1},
 		// A metered dish's own 0 W sample is a reading and stays in the
 		// series, where its sample is in time order: slot 400 is entry
-		// (400 + 899 - 5) mod 900 with the cursor at 5.
+		// (400 + 899 - 5) mod 900 with the cursor at 906.
 		{"metered, one real zero", func(h *dish.DishGetHistoryResponse) { h.PowerIn[400] = 0 },
 			13.5, 0, 1, 394},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			c := mkStub()
+			c.history.Current = 906
 			tc.mutate(c.history)
 			d := newDaemon(config{
 				interval: 2 * time.Second, idleInterval: 10 * time.Second,
 				idleHistInterval: time.Minute, mapInterval: time.Minute,
 				geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 			}, c)
-			d.startWall = t0.Add(-time.Hour)
 			d.goodTick(t0, c.status, true, true, 2*time.Second) // active: hist.json is written
 
 			raw := readFile(t, filepath.Join(dir, "status.json"))
@@ -548,7 +551,6 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, true, 2*time.Second)
 		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
 		if got, has := live["powerW"]; !has || got != 13.5 {
@@ -572,7 +574,6 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, true, 2*time.Second)
 		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
 		if got, has := live["powerW"]; !has || got != 13.5 {
@@ -580,8 +581,8 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		}
 		c.history.PowerIn = nil // the same history answer, cursor still 5
 		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
-		if d.lastNewest != 5 {
-			t.Fatalf("ring moved to %d, want the unchanged cursor 5 this case is about", d.lastNewest)
+		if d.lastNewest != 4 {
+			t.Fatalf("ring moved to %d, want slot 4 at cursor 5", d.lastNewest)
 		}
 		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
 		if got, has := live["powerW"]; has {
@@ -596,7 +597,6 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, true, 2*time.Second)
 		c.history = mkHist(7, []float32{20}, []float32{0})
 		c.history.PowerIn = nil
@@ -624,7 +624,6 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, true, 2*time.Second)
 		c.history.PowerIn = nil
 		d.goodTick(t0.Add(2*time.Second), c.status, false, true, 2*time.Second)
@@ -634,8 +633,8 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		}
 		c.history = mkHist(5, []float32{20}, []float32{0}) // the ring is back, cursor still 5
 		d.goodTick(t0.Add(4*time.Second), c.status, false, true, 2*time.Second)
-		if d.lastNewest != 5 {
-			t.Fatalf("ring moved to %d, want the unchanged cursor 5 this case is about", d.lastNewest)
+		if d.lastNewest != 4 {
+			t.Fatalf("ring moved to %d, want slot 4 at cursor 5", d.lastNewest)
 		}
 		live, _ = readJSON(t, dir, "status.json")["live"].(map[string]any)
 		if got, has := live["powerW"]; !has || got != 13.5 {
@@ -652,7 +651,6 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		// agree checks one tick: live.powerW is published exactly when
 		// hist.json's newest powerW slot holds a sample, and with its value.
 		agree := func(step string, want any) {
@@ -693,7 +691,6 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, false, 2*time.Second) // idle: no history fetched
 		if d.sampled {
 			t.Fatal("history was ingested")
@@ -704,17 +701,14 @@ func TestUnmeteredPowerOmitted(t *testing.T) {
 	})
 
 	t.Run("failed tick", func(t *testing.T) {
-		// A failed tick measures nothing and publishes the zero live block;
-		// that block carries no power either, metered dish or not.
+		// A failed tick measures nothing, including power.
 		dir := t.TempDir()
 		c := mkStub()
 		d := newDaemon(config{dir: dir}, c)
-		d.startWall = t0.Add(-time.Hour)
 		d.goodTick(t0, c.status, false, true, 2*time.Second)
 		d.failTick(t0.Add(2*time.Second), "refused", 2*time.Second, false)
-		live, _ := readJSON(t, dir, "status.json")["live"].(map[string]any)
-		if got, has := live["powerW"]; has {
-			t.Fatalf("a failed tick publishes live.powerW = %v, want no key", got)
+		if got := readJSON(t, dir, "status.json")["live"]; got != nil {
+			t.Fatalf("a failed tick publishes live = %v, want null", got)
 		}
 	})
 }
@@ -748,7 +742,6 @@ func TestHostileHistoryShortArrays(t *testing.T) {
 				geoInterval: time.Hour, geoTransitionInterval: time.Hour,
 				dir: t.TempDir(),
 			}, c)
-			d.startWall = t0.Add(-time.Hour)
 
 			d.goodTick(t0, c.status, false, true, 2*time.Second) // must not panic
 
@@ -772,9 +765,8 @@ func TestConsumeRefusesShortArraysDirectly(t *testing.T) {
 	c.history = mkHist(899, []float32{20}, []float32{0})
 	c.history.PopPingDropRate = c.history.PopPingDropRate[:1]
 	d := newDaemon(config{dir: t.TempDir()}, nil)
-	d.startWall = t0.Add(-time.Hour)
 	res := d.consume(c.history, 5, 899, t0)
-	if res.samples != 0 || res.downBytes != 0 {
+	if res.samples != 0 || len(res.usage) != 0 {
 		t.Fatalf("short-array consume advanced: %+v", res)
 	}
 	if d.hasHist {
@@ -806,7 +798,6 @@ func TestHostileNonFiniteFloats(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 
 	d.goodTick(t0, c.status, true, true, 2*time.Second) // active: hist.json is written
 
@@ -850,7 +841,6 @@ func TestOutageAnnounceCooldown(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 
 	rotating := func(i int) {
 		c.history = mkHist(uint64(500+i), []float32{20}, []float32{0})
@@ -880,7 +870,7 @@ func TestOutageAnnounceCooldown(t *testing.T) {
 			case "shuffled": // 7919 is coprime to 5000: a permutation
 				start = (i*7919)%5000 + 1
 			}
-			list[i] = &dish.DishOutage{Cause: dish.DishOutage_BOOTING, StartTimestampNs: int64(start) * 1e9, DurationNs: 1e9}
+			list[i] = &dish.DishOutage{Cause: dish.DishOutage_BOOTING, StartTimestampNs: (t0.Unix() + int64(start) - 4950) * 1e9, DurationNs: 1e9}
 		}
 		return list
 	}
@@ -888,11 +878,11 @@ func TestOutageAnnounceCooldown(t *testing.T) {
 		c.history = mkHist(uint64(600), []float32{20}, []float32{0})
 		c.history.Outages = padded(order)
 		d.goodTick(t0.Add(time.Minute), c.status, true, true, 2*time.Second)
-		if len(d.lastOutages) != maxOutageEntries {
-			t.Fatalf("%s: retained %d outages, want %d", order, len(d.lastOutages), maxOutageEntries)
+		if len(d.recent.Dish) != maxOutageEntries {
+			t.Fatalf("%s: retained %d outages, want %d", order, len(d.recent.Dish), maxOutageEntries)
 		}
-		if first, last := d.lastOutages[0].Start, d.lastOutages[len(d.lastOutages)-1].Start; first != 5000-maxOutageEntries+1 || last != 5000 {
-			t.Fatalf("%s: kept starts %d..%d, want %d..5000 (the newest)", order, first, last, 5000-maxOutageEntries+1)
+		if first, last := d.recent.Dish[0].StartNS, d.recent.Dish[maxOutageEntries-1].StartNS; first != (t0.Unix()+51-maxOutageEntries)*1e9 || last != (t0.Unix()+50)*1e9 {
+			t.Fatalf("%s: kept starts %d..%d, want the newest", order, first, last)
 		}
 	}
 	// Notifications come out of one bucket whatever fires them (a fresh
@@ -928,7 +918,7 @@ func TestOutageAnnounceCooldown(t *testing.T) {
 	sent = 0
 	fixed := []*dish.DishOutage{{
 		Cause:            dish.DishOutage_BOOTING,
-		StartTimestampNs: (t0.Unix() - 5) * 1e9,
+		StartTimestampNs: (t0.Unix() - 2) * 1e9,
 		DurationNs:       3e9,
 	}}
 	d2.observeDishOutages(fixed, t0, 4*time.Second)
@@ -949,7 +939,6 @@ func TestRotatingIDDebounce(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: dir,
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 
 	for i := 0; i < 50; i++ {
 		c.status = statusWithID(fmt.Sprintf("fake-%02d", i))
@@ -976,11 +965,9 @@ func TestRotatingIDDebounce(t *testing.T) {
 	c.status.DeviceInfo.SoftwareVersion = strings.Repeat("s", 300)
 	c.history = mkHist(uint64(600), []float32{20}, []float32{0})
 	d.goodTick(t0.Add(time.Minute), c.status, false, true, 2*time.Second) // a new id: first answer only pends
-	// A new id: the first answer only pends, and the pending tick publishes
-	// that id beside the partition STILL being written — the adopted dish's,
-	// never the pending one's.
-	if dish, _ := readJSON(t, dir, "status.json")["dish"].(map[string]any); dish["id"] != want || dish["dir"] != "fake-00" {
-		t.Fatalf("pending tick: dish = %v, want the pending id beside dir %q", dish, "fake-00")
+	sf := readJSON(t, dir, "status.json")
+	if dish, _ := sf["dish"].(map[string]any); sf["pending"] != true || dish["id"] != "" || dish["dir"] != nil {
+		t.Fatalf("pending tick mixed identities: %v", sf)
 	}
 	c.status.DeviceInfo.Id += "tail-beyond-the-cap"                                     // same clipped id
 	d.goodTick(t0.Add(time.Minute+2*time.Second), c.status, false, true, 2*time.Second) // second: switches
@@ -1040,7 +1027,7 @@ func TestControlLineTruncation(t *testing.T) {
 			if tc.busy {
 				ch <- "occupied"
 			}
-			go serveControlConn(server, ch)
+			go serveControlConn(server, ch, nil)
 			client.SetDeadline(time.Now().Add(2 * time.Second))
 			go func() {
 				for _, w := range tc.writes {
@@ -1090,7 +1077,7 @@ func TestControlLineTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch := make(chan string, 1)
-	go serveControlConn(server, ch)
+	go serveControlConn(server, ch, nil)
 	if _, err := io.WriteString(client, "set host 1."); err != nil {
 		t.Fatal(err)
 	}
@@ -1246,7 +1233,6 @@ func TestMapRefusalLoggedOncePerReason(t *testing.T) {
 		idleHistInterval: time.Minute, mapInterval: time.Minute,
 		geoInterval: time.Hour, geoTransitionInterval: time.Hour, dir: t.TempDir(),
 	}, c)
-	d.startWall = t0.Add(-time.Hour)
 	at := t0
 	attempt := func(res *dish.DishGetObstructionMapResponse) string { // one dashboard tick with the map due
 		c.mapRes = res
@@ -1294,7 +1280,6 @@ func TestFailTickNotifyWarmGate(t *testing.T) {
 
 	d := newDaemon(config{}, nil)
 	d.cfg.dir = t.TempDir() // failTick persists; keep writes out of CWD
-	d.startWall = t0.Add(-time.Hour)
 	// The canonical at-home dark-dish case with no LAN signal: fresh egress
 	// says Starlink, which keeps the link CONFIRMED while the RPC is down.
 	// No route change ever happened (lastRouteChangedUnix = 0), so the geo
@@ -1309,8 +1294,7 @@ func TestFailTickNotifyWarmGate(t *testing.T) {
 		t.Fatalf("cold-start failures sent %d notifications, want 0", sent)
 	}
 
-	d.warm = true // first good tick happened
-	d.failed = 0
+	d.goodTick(t0.Add(8*time.Second), onlineStatus(), false, false, 2*time.Second)
 	d.failTick(t0.Add(10*time.Second), "refused", 2*time.Second, false)
 	d.failTick(t0.Add(12*time.Second), "refused", 2*time.Second, false)
 	if sent != 1 {
@@ -1330,7 +1314,6 @@ func TestEgressOutageRouteGate(t *testing.T) {
 
 	d := newDaemon(config{}, nil)
 	d.cfg.dir = t.TempDir()
-	d.startWall = t0.Add(-time.Hour)
 	d.warm = true
 	d.lastRouteChangedUnix = t0.Unix() // route changed now: just left home
 	// Stale home answer, captured before the route change.
@@ -1345,23 +1328,17 @@ func TestEgressOutageRouteGate(t *testing.T) {
 		t.Fatalf("stale pre-change geo raised an outage: sent=%d track=%v", sent, d.openOutage)
 	}
 
-	// The next egress answer is captured after the route change and still
-	// says Starlink: the machine genuinely sits on the dish's network, so
-	// the persisting RPC failure is real downtime and fires.
+	// The next egress answer names Starlink but cannot tell which terminal.
 	d.geo = geoInfo{Ts: t0.Unix() + 35, IsStarlink: true, ASN: starlinkASN, Org: "SpaceX"}
 	d.failTick(t0.Add(40*time.Second), "refused", 10*time.Second, false)
 	d.failTick(t0.Add(50*time.Second), "refused", 10*time.Second, false)
-	if sent != 1 || d.openOutage == nil {
-		t.Fatalf("post-change egress outage did not fire: sent=%d track=%v", sent, d.openOutage)
+	if sent != 0 || d.openOutage != nil || d.daily.TotalS != 0 || d.sessionS != 0 {
+		t.Fatalf("unverified terminal booked loss: sent=%d track=%v daily=%+v", sent, d.openOutage, d.daily)
 	}
 }
 
 func TestEgressOutageDishOKGate(t *testing.T) {
-	// Mirror of TestEgressOutageRouteGate: the gate also opens when an
-	// identity-verified dish answer postdates the route change — a real
-	// at-home dish outage behind a transient route change still notifies,
-	// even when egress lookups keep failing (dish deaths normally take the
-	// internet down with them).
+	// A verified identity and egress on this route allow local loss to notify.
 	sent := 0
 	realSend := notifySend
 	notifySend = func(summary, body string) error { sent++; return nil }
@@ -1369,7 +1346,6 @@ func TestEgressOutageDishOKGate(t *testing.T) {
 
 	d := newDaemon(config{}, nil)
 	d.cfg.dir = t.TempDir()
-	d.startWall = t0.Add(-time.Hour)
 	d.warm = true
 	d.lastRouteChangedUnix = t0.Unix() // route changed now (transient, at home)
 	// Stale home geo from before the change; post-change lookups keep
@@ -1385,10 +1361,8 @@ func TestEgressOutageDishOKGate(t *testing.T) {
 		t.Fatalf("pre-change dish answer did not suppress: sent=%d track=%v", sent, d.openOutage)
 	}
 
-	// One identity-verified answer at +20 (dish blipped back once): the
-	// machine is provably on the dish's network now, so a persisting
-	// RPC failure is real downtime and fires.
-	d.link.LastDishOK = t0.Unix() + 20
+	d.goodTick(t0.Add(30*time.Second), onlineStatus(), false, false, 10*time.Second)
+	d.geo = geoInfo{Ts: t0.Unix() + 35, IsStarlink: true}
 	d.failTick(t0.Add(40*time.Second), "refused", 10*time.Second, false)
 	d.failTick(t0.Add(50*time.Second), "refused", 10*time.Second, false)
 	if sent != 1 || d.openOutage == nil {

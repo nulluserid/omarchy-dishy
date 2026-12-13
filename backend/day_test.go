@@ -124,9 +124,15 @@ func TestDayWatermarkRestart(t *testing.T) {
 		t.Fatalf("N after overlap re-feed = %d, want 30", got.N)
 	}
 	// Fresh sample advances.
-	feedAt(d2, start.Add(30*time.Second), 10.0, pf32(20), 0)
+	feedAt(d2, start.Add(30*time.Second), 20.0, nil, 1)
 	if d2.day.file.LastTs != start.Add(30*time.Second).Unix() {
 		t.Errorf("LastTs = %d, want %d", d2.day.file.LastTs, start.Add(30*time.Second).Unix())
+	}
+	d2.persistDay(start.Add(30*time.Second), true)
+	reloaded := newDaemon(config{dir: d.cfg.dir}, nil)
+	reloaded.initDay(start.Add(31 * time.Second))
+	if got := reloaded.day.file.Minutes[600]; got.N != 31 || got.DownTyp != 10 || got.Up != 1.03 || got.Ping != 20 || got.Drop != 0.0323 {
+		t.Fatalf("reloaded minute = %+v, want the original 30 samples plus one", got)
 	}
 	// An oversize day file is not one this daemon wrote: a restart treats it
 	// like a corrupt one and starts fresh instead of loading it. The valid
@@ -144,6 +150,43 @@ func TestDayWatermarkRestart(t *testing.T) {
 	d3.initDay(start.Add(31 * time.Second))
 	if d3.day.file.LastTs != 0 {
 		t.Fatalf("oversize day file loaded: LastTs = %d, want a fresh file", d3.day.file.LastTs)
+	}
+}
+
+func TestLegacyDayPartial(t *testing.T) {
+	for _, count := range []uint64{1, 31} {
+		d := mkDayDaemon(t)
+		start := time.Date(t0.Year(), t0.Month(), t0.Day(), 10, 0, 0, 0, t0.Location())
+		d.day.file.Minutes[600] = dayMinute{N: 30, Ping: 20}
+		d.day.file.LastTs = start.Unix() + 29
+		d.link.OnStarlink = true
+		d.ingest(mkHist(count, []float32{20}, []float32{0}), 1000, true, start.Add(30*time.Second))
+		d.persistDay(start.Add(30*time.Second), true)
+		want := 30
+		if count == 31 {
+			want = 31
+		}
+		if got := d.day.file.Minutes[600].N; got != want {
+			t.Errorf("retained %d: got %d samples, want %d", count, got, want)
+		}
+	}
+}
+
+func TestDayRepeatedHour(t *testing.T) {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Date(2026, 11, 1, 8, 30, 0, 0, time.UTC).In(loc)
+	second := first.Add(time.Hour)
+	d := newDaemon(config{dir: t.TempDir()}, nil)
+	d.initDay(first)
+	feedAt(d, first, 5, pf32(15), 0)
+	d.persistDay(first, true)
+	feedAt(d, second, 10, pf32(25), 0)
+	d.persistDay(second, true)
+	if got := d.day.file.Minutes[90]; got.Ts != second.Unix() || got.N != 1 || got.Ping != 25 {
+		t.Fatalf("merged the two occurrences of 01:30: %+v", got)
 	}
 }
 
@@ -179,7 +222,6 @@ func TestDayRollAndPrune(t *testing.T) {
 func TestDayOffNetworkGate(t *testing.T) {
 	d := newDaemon(config{dir: t.TempDir()}, nil)
 	d.initDay(t0)
-	d.startWall = t0.Add(-time.Hour)
 	d.link.OnStarlink = false
 
 	h := mkHist(ringSize-1, []float32{20}, []float32{0})
@@ -199,11 +241,11 @@ func TestDayOffNetworkGate(t *testing.T) {
 // too-idle windows yield nil.
 func TestTypicalDownNow(t *testing.T) {
 	d := newDaemon(config{}, nil)
-	d.resetArrays()
+	h := mkHist(901, []float32{20}, []float32{0})
 	// Newest 60 slots: 30 idle (0.5), 25 at 10, 5 at 50 (newest last).
 	for k := 0; k < 60; k++ {
-		slot := (ringSize - 60 + k) % ringSize
-		var v float64
+		slot := (901 - 60 + k) % ringSize
+		var v float32
 		switch {
 		case k < 30:
 			v = 0.5
@@ -212,11 +254,9 @@ func TestTypicalDownNow(t *testing.T) {
 		default:
 			v = 50.0
 		}
-		d.arrays[aDown][slot] = pf(v, 2)
-		d.arrays[aUp][slot] = pf(v/10, 2)
+		h.DownlinkThroughputBps[slot] = v * 1e6
 	}
-	d.lastNewest = ringSize - 1
-	d.lastSampleWall = t0
+	d.ingest(h, 1000, true, t0)
 
 	got := typicalDownNow(&d.arrays, d.lastNewest, d.lastSampleWall, t0)
 	if got == nil {
@@ -232,12 +272,17 @@ func TestTypicalDownNow(t *testing.T) {
 		t.Errorf("stale typical = %v, want nil", *got)
 	}
 
-	// All idle → nil.
-	for k := 0; k < 60; k++ {
-		slot := (ringSize - 60 + k) % ringSize
-		d.arrays[aDown][slot] = pf(0.5, 2)
+	if got := typicalDownNow(&d.arrays, d.lastNewest, t0, t0.Add(57*time.Second)); got != nil {
+		t.Error("only three seconds in the window, want nil")
 	}
-	if got := typicalDownNow(&d.arrays, d.lastNewest, d.lastSampleWall, t0); got != nil {
+	// Idle just below the cutoff, even if the rounded chart shows 1 Mbps.
+	for i := range h.DownlinkThroughputBps {
+		h.DownlinkThroughputBps[i] = 999999
+	}
+	h.Current += 60
+	now := t0.Add(time.Minute)
+	d.ingest(h, 1060, true, now)
+	if got := typicalDownNow(&d.arrays, d.lastNewest, d.lastSampleWall, now); got != nil {
 		t.Errorf("idle typical = %v, want nil", *got)
 	}
 }

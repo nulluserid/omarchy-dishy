@@ -50,14 +50,29 @@ Panel {
   // switch in the bar widget rebinds histFile/dayFile with it.
   readonly property string stateDir: root.hostWidget ? root.hostWidget.stateDir
     : Model.stateDirFor(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"))
-  onStateDirChanged: root.cancelEventsRead()
   readonly property string binPath: decodeURIComponent(
     Qt.resolvedUrl("backend/bin/starlinkd").toString().replace(/^file:\/\//, ""))
 
-  // status.json mirror (kept fresh by the bar widget's own timer).
-  readonly property var s: status ? status.statusData : null
-  readonly property bool sStale: status ? status.stale : true
-  readonly property string level: status ? status.level : "none"
+  // Also expire a snapshot on the panel clock when the bar interval is long.
+  property real panelNowS: Date.now() / 1000
+  readonly property real nowS: Math.max(panelNowS, status ? status.nowS || 0 : 0)
+  readonly property var s: Model.snapshot(status ? status.statusData : null, nowS)
+  readonly property bool hasData: !!s
+  readonly property var live: Model.liveValues(s)
+  readonly property var usage: Model.usageFor(s, nowS)
+  readonly property var avail: s && s.avail && Model.localDate(s.ts) === Model.localDate(nowS) ? s.avail : {}
+  readonly property var obs: s && s.ok && s.obs ? s.obs : {}
+  readonly property string level: s && s.ok ? Model.level(s) : "none"
+  readonly property string watch: s ? JSON.stringify([stateDir, s.watchId, s.dish.id]) : ""
+  readonly property bool canControl: !!(s && s.ok && !Model.isOffNetwork(s))
+  readonly property string guard: canControl && usage && Model.token(usage.resetGuard) ? usage.resetGuard : ""
+  onCanControlChanged: if (!canControl) disarm()
+  onWatchChanged: {
+    clearWatch()
+    if (opened) refreshRecentOutages()
+  }
+  onGuardChanged: if (armedAction === "reset-usage") disarm()
+  onSChanged: if (opened) refreshRecentOutages()
   // good/warn: contrast-adaptive okColor / warnColor; bad: the palette's urgent;
   // none: the palette's muted with its colour taken out. Muted itself is a
   // tinted blue on some themes, a step from the accent — not the grey the
@@ -66,33 +81,12 @@ Panel {
     : level === "warn" ? root.warnColor
     : level === "bad" ? Commons.Color.urgent
     : Qt.hsla(0, 0, Commons.Color.muted.hslLightness, 1)
-  readonly property bool hasData: s !== null && !sStale
-  readonly property bool isOnlineNow: root.hasData && !!root.s && root.s.state === "ONLINE"
-  // Monotonic Unix-seconds watermark of proven ONLINE status; never reset on
-  // close() so a single missed poll later cannot revive an older orphaned
-  // outage_start in events.jsonl.
-  property real lastOnlineTs: 0
-  function recordOnlineWatermark() {
-    // Check raw s / sStale / s.state directly rather than the derived
-    // isOnlineNow binding, which can still hold its pre-change value while
-    // onSChanged runs during an ONLINE -> OFFLINE transition.
-    if (!root.s || root.sStale || root.s.state !== "ONLINE") return
-    var ts = Model.num(root.s.ts, root.panelNowS)
-    if (ts !== null && ts > root.lastOnlineTs) root.lastOnlineTs = ts
-  }
-  onIsOnlineNowChanged: root.recordOnlineWatermark()
-  onSChanged: root.recordOnlineWatermark()
-  // Live wall-clock seconds updated on open() and at the top of every 2 s tick
-  // so ongoing outage durations, "ago" timestamps, and the Last 24h strip keep
-  // advancing even when hist.json's h.ts freezes during an RPC outage.
-  property real panelNowS: Math.floor(Date.now() / 1000)
-
   // The header's alert row, as chips: the alert labels that fit beside the
   // title, "+N more" for the rest, then the update notice (Model.fitChips).
   // Measured with the chip's own font, so what it counts as fitting is what
   // the chips draw; the room is the header less the glyph and the title.
   readonly property var alertChips: Model.fitChips(
-    Model.allAlertLabels(s), Model.updateNotice(s),
+    Model.allAlertLabels(s && s.ok ? s : null), Model.updateNotice(s && s.ok ? s : null),
     function(text) { return chipFont.advanceWidth(text) },
     header.width - (heroGlyph.width + Style.space(14) + heroTitle.implicitWidth) - Style.space(10),
     root.styleSpacing.sm, Style.space(6))
@@ -103,8 +97,8 @@ Panel {
     font.pixelSize: root.styleFont.bodySmall
   }
 
-  // The controls' width: a button as the shell sizes it for the armed label,
-  // which every control is given.
+  // Measure both labels with the shell's own padding so arming never
+  // changes the pointer target or pushes a button onto a second line.
   Button {
     id: confirmProbe
     visible: false
@@ -112,6 +106,23 @@ Panel {
     fontSize: root.styleFont.bodySmall
     fontFamily: root.fontFamily
     bordered: true
+  }
+  Button {
+    id: resetProbe
+    visible: false
+    text: "Clear prior days"
+    fontSize: root.styleFont.bodySmall
+    fontFamily: root.fontFamily
+    bordered: true
+  }
+
+  property var recentOutages: []
+  function refreshRecentOutages() {
+    var next = Model.recentOutages(root.s ? root.s.outages : null, root.nowS)
+    if (!Model.sameOutages(root.recentOutages, next)) {
+      root.hoveredOutage = null
+      root.recentOutages = next
+    }
   }
 
   // hist.json: parsed only while open; null = unreadable, oversize or
@@ -122,7 +133,23 @@ Panel {
   // and not on every 2 s reload, whose parse yields a fresh, identical array.
   property var h: null
   property var map: null
+  property bool resyncHistory: false
   function reloadHist() {
+    // The bar and the daemon can be a tick out of phase indefinitely.
+    // After a mismatch, sample the small status file beside the next
+    // scheduled history read; never loop over either file.
+    if (root.resyncHistory) {
+      root.resyncHistory = false
+      root.refreshStatus()
+    }
+    if (!root.opened) return
+    if (!root.s || !root.s.histRevision || !root.s.sampleTs) {
+      root.h = null
+      root.map = null
+      return
+    }
+    if (Model.matchesHist(root.h, root.s)) return
+    var candidate = null
     try {
       histFile.reload()
       // Bounded and shape-checked: the dish endpoint behind this file is
@@ -130,121 +157,25 @@ Panel {
       // before the parse and one whose series are not the ring's is dropped
       // after it — both as unreadable, so the loops over h scale with the
       // ring, never with the file.
-      root.h = Model.validHist(Model.parseBounded(histFile.text(), Model.MAX_HIST_CHARS))
-    } catch (e) {
-      root.h = null
-    }
+      const file = Model.parseBounded(histFile.text(), Model.MAX_HIST_CHARS)
+      root.resyncHistory = !!file && !Model.matchesHist(file, root.s)
+      candidate = Model.validHist(file, root.s)
+    } catch (e) { }
+    // During publication a newer file can precede its status. Leave a
+    // previously matched, dated chart in place until the next normal tick.
+    if (!candidate && root.h && root.h.watchId === root.s.watchId
+        && root.h.histRevision < root.s.histRevision && root.h.ts <= root.s.sampleTs) return
+    root.h = candidate
     var next = Model.validMap(root.h ? root.h.map : null)
     if (!Model.sameMap(root.map, next)) root.map = next
-    root.refreshRecentOutages()
-  }
-
-  // events.jsonl: daemon-recorded offline / left-network transitions over the
-  // last 24 h, merged with hist.json's dish outages so router/dish reboots
-  // appear alongside dish-reported events even after the dish ring resets.
-  // Read asynchronously out-of-process via `starlinkd read-events` (strictly
-  // read-only, O_NOFOLLOW|O_NONBLOCK, regular-file & 600 KB pre-read cap) so
-  // an oversized or non-regular path can never stall the shared shell thread.
-  // Raw file text and recovery watermark are cached so unchanged 2 s ticks
-  // skip reparsing unless an ongoing outage can be reconciled by newer ONLINE
-  // evidence (ongoing outage durations are computed live from panelNowS);
-  // recentOutages is updated only when Model.sameOutages() detects a real
-  // change so Repeater delegates and row hover state survive 2 s ticks.
-  property var eventOutages: []
-  property string eventsRawCache: ""
-  property real eventsRecoveredCache: 0
-  property bool eventsHasOngoing: false
-  property int eventsReadGen: 0
-  property var recentOutages: []
-  function refreshRecentOutages() {
-    var next = Model.mergeOutages(
-      root.h ? root.h.outages : [], root.eventOutages, root.panelNowS)
-    if (!Model.sameOutages(root.recentOutages, next)) root.recentOutages = next
-  }
-  function cancelEventsRead() {
-    root.eventsReadGen++
-    eventsProc.active = false
-    eventsProc.exited = false
-    eventsProc.streamDone = false
-    eventsProc.exitCode = -1
-    eventsProc.exitStatus = -1
-    if (eventsProc.running) eventsProc.running = false
-  }
-  function applyEventsRaw(raw, ok) {
-    if (!root.opened) return
-    root.recordOnlineWatermark()
-    var recTs = root.lastOnlineTs
-    if (!ok) {
-      root.eventsRawCache = ""
-      root.eventsRecoveredCache = 0
-      root.eventsHasOngoing = false
-      root.eventOutages = []
-      root.refreshRecentOutages()
-      return
-    }
-    var text = raw === null || raw === undefined ? "" : String(raw)
-    if (text !== root.eventsRawCache || (root.eventsHasOngoing && recTs > root.eventsRecoveredCache)) {
-      root.eventsRawCache = text
-      root.eventsRecoveredCache = recTs
-      root.eventOutages = text !== ""
-        ? Model.parseRecentEventOutages(text, root.panelNowS, undefined, recTs)
-        : []
-      let ongoing = false
-      for (let i = 0; i < root.eventOutages.length; i++) {
-        if (root.eventOutages[i] && root.eventOutages[i].ongoing) {
-          ongoing = true
-          break
-        }
-      }
-      root.eventsHasOngoing = ongoing
-    }
-    root.refreshRecentOutages()
-  }
-  function reloadEvents() {
-    root.recordOnlineWatermark()
-    // Reconcile any cached ongoing outage immediately on newer ONLINE evidence
-    // without waiting for the async read to finish.
-    if (root.eventsHasOngoing && root.lastOnlineTs > root.eventsRecoveredCache) {
-      root.applyEventsRaw(root.eventsRawCache, true)
-    }
-    if (!root.opened || eventsProc.running || eventsProc.active) return
-    if (root.stateDir === "") {
-      root.applyEventsRaw("", false)
-      return
-    }
-    eventsProc.gen = ++root.eventsReadGen
-    eventsProc.active = true
-    eventsProc.exited = false
-    eventsProc.streamDone = false
-    eventsProc.exitCode = -1
-    eventsProc.exitStatus = -1
-    eventsProc.command = [root.binPath, "read-events"]
-    eventsProc.running = true
-    if (!eventsProc.running && eventsProc.active && !eventsProc.exited) {
-      eventsProc.active = false
-      eventsProc.exited = false
-      eventsProc.streamDone = false
-      eventsProc.exitCode = -1
-      eventsProc.exitStatus = -1
-      root.applyEventsRaw("", false)
-    }
   }
 
   // day-YYYYMMDD.json: per-minute day aggregates, read only while open;
   // null = missing, unreadable, oversize, or not a day file of the day
   // asked for (Model.validDay) — then that day reads as no data.
-  // The Last 24h plot is a trailing window with "now" at its right edge
-  // (Model.rolling24h): the minutes after "now" from yesterday's file,
-  // then today's up to "now". So two day files are read — today's on
-  // every reload, yesterday's from the cache below.
-  // The files live in the current dish's partition (CONTRACT.md v4): the
-  // daemon's own `dish.dir` names it (Model.dishDir), which during an
-  // identity switch is the current dish's partition, not the pending
-  // id's. Only older daemons lack the field; they get the sanitized id as
-  // a fallback. With no dish known there is no partition to name, and the
-  // paths stay empty: a ≤ v1.2 top-level day file may be another dish's.
-  // The stamps re-bind at local midnight; the paths follow the dish.
+  // A trailing day may span three local dates just after a short DST day.
   property var dayData: null
+  property var olderDayData: null
   // Yesterday's file, parsed once per path. The daemon writes its final
   // version — the last minute closed out — on its first sample after
   // midnight, up to a minute later with the panel closed. So it is read on
@@ -262,8 +193,7 @@ Panel {
   property string prevDayStamp: Qt.formatDateTime(Model.dateOffset(new Date(), -1), "yyyyMMdd")
   property string prevDayIso: Qt.formatDateTime(Model.dateOffset(new Date(), -1), "yyyy-MM-dd")
   readonly property string dayBase: {
-    var dir = Model.dishDir(s)
-    return dir === "" ? "" : root.stateDir + "/dishes/" + dir + "/day-"
+    return root.s ? root.stateDir + "/dishes/" + root.s.dish.dir + "/day-" : ""
   }
   readonly property string dayPath: root.dayBase === "" ? "" : root.dayBase + root.dayStamp + ".json"
   readonly property string prevDayPath: root.dayBase === "" ? "" : root.dayBase + root.prevDayStamp + ".json"
@@ -284,7 +214,8 @@ Panel {
     // One clock reading names today, yesterday and the window's last
     // minute: separate ones could straddle a midnight between naming a
     // file and indexing into it.
-    var now = new Date()
+    if (!root.s) return
+    var now = new Date(root.panelNowS * 1000)
     var yesterday = Model.dateOffset(now, -1)
     root.dayStamp = Qt.formatDateTime(now, "yyyyMMdd")
     root.dayIso = Qt.formatDateTime(now, "yyyy-MM-dd")
@@ -294,15 +225,22 @@ Panel {
     // Yesterday: read when its path is new to the panel, or while the day
     // is under two minutes old; with no path there is nothing to keep.
     var prevPath = root.prevDayPath
+    var firstDate = Model.localDate(root.panelNowS - 1439 * 60)
+    if (firstDate !== root.dayIso && firstDate !== root.prevDayIso) {
+      if (!root.olderDayData || root.olderDayData.date !== firstDate) {
+        olderDayFile.path = root.dayBase + firstDate.replace(/-/g, "") + ".json"
+        root.olderDayData = root.readDay(olderDayFile, firstDate)
+      }
+    } else root.olderDayData = null
     if (prevPath === "" || root.prevDayLoadedPath !== prevPath || cur < 2) {
       root.prevDayData = prevPath !== "" ? root.readDay(prevDayFile, root.prevDayIso) : null
       root.prevDayLoadedPath = prevPath
     }
     root.dayData = root.dayPath !== "" ? root.readDay(dayFile, root.dayIso) : null
-    var next = Model.rolling24h(root.prevDayData, root.dayData, cur)
-    if (!Model.sameSeries(root.daySeries, next)) root.daySeries = next
-    var nextDrops = Model.rolling24hDrops(root.prevDayData, root.dayData, cur)
-    if (!Model.sameSeries(root.dayDropSeries, nextDrops)) root.dayDropSeries = nextDrops
+    var next = Model.rolling24h(root.prevDayData, root.dayData, root.panelNowS, root.olderDayData)
+    if (!Model.sameSeries(root.daySeries, next.values)) root.daySeries = next.values
+    if (!Model.sameSeries(root.dayDropSeries, next.drops)) root.dayDropSeries = next.drops
+    root.daySamples = next.samples
   }
 
   // The last 24 hours of typical downlink, one entry per minute with "now"
@@ -314,6 +252,7 @@ Panel {
   // parse yields a fresh, identical series.
   property var daySeries: []
   property var dayDropSeries: []
+  property int daySamples: 0
 
   // Shared chart-well surface tokens derived from the active foreground so
   // every graph shares the same subtle recessed frame on dark and light themes.
@@ -332,11 +271,90 @@ Panel {
   // two-step confirm before anything is spawned; nothing auto-fires.
   property var hoveredOutage: null
   property string armedAction: ""
-  property bool ctlBusy: false
+  property string armedGuard: ""
+  property var activeCtl: null
+  readonly property bool ctlBusy: activeCtl !== null
   property bool ctlFailed: false
   property string ctlResult: ""
-  property string ctlOutput: ""
-  property string ctlErrText: ""
+
+  function disarm() {
+    root.armedAction = ""
+    root.armedGuard = ""
+  }
+
+  function clearWatch() {
+    root.disarm()
+    root.ctlResult = ""
+    if (root.activeCtl) root.activeCtl.obsolete = true
+    root.hoveredOutage = null
+    root.recentOutages = []
+    root.h = null
+    root.map = null
+    root.resyncHistory = false
+    root.dayData = null
+    root.prevDayData = null
+    root.prevDayLoadedPath = ""
+    root.olderDayData = null
+    root.daySeries = []
+    root.dayDropSeries = []
+    root.daySamples = 0
+  }
+
+  function refreshStatus() {
+    if (root.hostWidget) root.hostWidget.refreshStatus()
+    root.panelNowS = Date.now() / 1000
+  }
+
+  function controlClick(action) {
+    if (root.ctlBusy || !root.opened) return
+    var watch = root.watch
+    var confirming = root.armedAction === action
+    var reset = action === "reset-usage"
+    root.refreshStatus()
+    if (!root.opened || !root.canControl || root.watch !== watch || (reset && !root.guard)) return
+    if (!confirming) {
+      root.ctlResult = ""
+      root.armedGuard = reset ? root.guard : ""
+      root.armedAction = action
+      confirmTimeout.restart()
+      return
+    }
+    if (root.armedAction !== action || (reset && root.guard !== root.armedGuard)) return
+    var args = reset ? [root.binPath, "panel", "reset-usage", root.armedGuard] : [root.binPath, action]
+    root.disarm()
+    root.ctlFailed = false
+    root.ctlResult = reset ? "Clearing prior days…" : "Running " + action + "…"
+    root.activeCtl = controlProcess.createObject(root, {
+      command: args, reset: reset, day: Model.localDate(root.nowS)
+    })
+    if (!root.activeCtl) {
+      root.ctlFailed = true
+      root.ctlResult = "Could not start command"
+      return
+    }
+    ctlTimeout.restart()
+    root.activeCtl.running = true
+  }
+
+  function finishCtl(proc, ok) {
+    if (!proc || proc !== root.activeCtl) return
+    ctlTimeout.stop()
+    root.activeCtl = null
+    if (proc.running) proc.signal(9)
+    if (root.opened && !proc.obsolete) {
+      const watch = root.watch
+      root.refreshStatus()
+      // CLI exit 0 for reset requires the daemon's commit reply. On a lost
+      // reply show the refreshed ledger but never retry or infer success.
+      if (root.opened && watch === root.watch && proc.day === Model.localDate(root.nowS)) {
+        root.ctlFailed = !ok
+        root.ctlResult = proc.reset
+          ? (ok ? "Prior days cleared. Today kept." : "Reset unconfirmed. Check All-time.")
+          : (ok ? "Done" : (proc.errorText || "Command failed"))
+      } else root.ctlResult = ""
+    }
+    proc.destroy()
+  }
 
   // Panel <-> daemon cadence link: opening the dashboard asks starlinkd for
   // an immediate refresh and opens the fast-poll lease; a 60 s heartbeat
@@ -344,57 +362,60 @@ Panel {
   // lease itself (90 s) covers a crashed shell (CONTRACT.md "Panel control
   // socket"). Best-effort: errors only mean the daemon runs at idle cadence.
   function notifyPanel(mode) {
-    if (ctlLink.running) return
+    if (ctlLink.running) {
+      ctlLink.pending = mode
+      return
+    }
+    ctlLink.pending = ""
     ctlLink.command = [root.binPath, "panel", mode]
     ctlLink.running = true
   }
 
   onOpenedChanged: {
     root.notifyPanel(root.opened ? "open" : "close")
-    if (!root.opened) root.cancelEventsRead()
+    if (!root.opened) root.clearWatch()
   }
   Component.onDestruction: {
-    root.cancelEventsRead()
     if (root.opened) root.notifyPanel("close")
   }
 
-  function runCtl(action) {
-    if (root.ctlBusy) return
-    root.armedAction = ""
-    root.ctlFailed = false
-    root.ctlResult = "Running " + action + "…"
-    root.ctlOutput = ""
-    root.ctlErrText = ""
-    ctl.action = action
-    ctl.command = [root.binPath, action]
-    root.ctlBusy = true
-    ctl.running = true
+  // Measure bottom-up, including Repeater delegates that were just created.
+  // Only the natural opening size is latched. The fitted cap and insets
+  // remain bound to KeyboardPanel so a screen change can still clamp it.
+  property real openingHeight: 0
+  property real openingEvents: 0
+  readonly property real eventHeight: recentOutages.length ? outageSection.implicitHeight + dashColumn.spacing : 0
+  readonly property bool narrow: dashScroll.width < Style.space(644)
+  readonly property int plotExtra: Math.max(0, Math.floor(Math.min(dashScroll.height, openingHeight)
+    - openingHeight + openingEvents - eventHeight))
+  readonly property int topExtra: Math.floor(plotExtra / (narrow ? 3 : 2))
+  readonly property int dayExtra: plotExtra - topExtra * (narrow ? 2 : 1)
+  readonly property int scaleUnit: Style.space(100)
+  onScaleUnitChanged: if (opened) Qt.callLater(root.measureDashboard)
+
+  function layoutTree(item) {
+    for (let i = 0; i < item.children.length; i++) root.layoutTree(item.children[i])
+    if (item instanceof Column || item instanceof Row || item instanceof Flow) item.forceLayout()
+  }
+
+  function measureDashboard() {
+    root.openingEvents = 0
+    root.layoutTree(dashColumn)
+    root.openingHeight = dashColumn.implicitHeight
+    root.openingEvents = root.eventHeight
   }
 
   function open() {
-    root.panelNowS = Math.floor(Date.now() / 1000)
-    root.recordOnlineWatermark()
+    if (root.opened) return
+    root.refreshStatus()
+    if (root.hostWidget && root.hostWidget.autoHide && root.hostWidget.offNetwork) return
+    root.refreshRecentOutages()
+    root.measureDashboard()
+    dashScroll.cancelFlick()
+    dashScroll.contentY = 0
     root.controller.show()
   }
-  function close() {
-    root.cancelEventsRead()
-    root.controller.hide()
-    root.h = null
-    root.map = null
-    root.eventOutages = []
-    root.eventsRawCache = ""
-    root.eventsRecoveredCache = 0
-    root.eventsHasOngoing = false
-    root.recentOutages = []
-    // Day files are parsed only while open. Yesterday's cached parse goes
-    // with its path, so reopening reads it afresh.
-    root.dayData = null
-    root.prevDayData = null
-    root.prevDayLoadedPath = ""
-    root.ctlResult = ""
-    root.armedAction = ""
-    root.hoveredOutage = null
-  }
+  function close() { root.controller.hide() }
   function toggle() { root.opened ? root.close() : root.open() }
 
   function scrollBy(dy) {
@@ -402,18 +423,17 @@ Panel {
     dashScroll.contentY = Math.max(0, Math.min(max, dashScroll.contentY + dy * 80))
   }
 
-  // mean/p50/p95: lat5m when fresh, else derived from the series. The mean is
-  // drawn as a single dashed guide across the latency envelope.
+  readonly property bool matched: Model.matchesHist(h, s)
+  readonly property bool freshPlot: !!(matched && h && s && s.ok && nowS - h.ts <= 30)
   readonly property var latencyP: {
-    var lat = s && s.lat5m ? s.lat5m : {}
-    var series = h ? h.latencyMs : []
+    var lat = root.s && root.s.sampleTs ? root.s.lat5m : null
+    var valid = lat && Number.isInteger(lat.samples) && lat.samples > 0 && lat.samples <= 300
     return {
-      mean: lat.mean !== undefined && lat.mean !== null ? lat.mean : Model.seriesStats(series).avg,
-      p50: lat.p50 !== undefined && lat.p50 !== null ? lat.p50 : Model.percentile(series, 50),
-      p95: lat.p95 !== undefined && lat.p95 !== null ? lat.p95 : Model.percentile(series, 95)
+      mean: valid && Model.nonnegative(lat.mean) && lat.mean > 0 ? lat.mean : null,
+      p95: valid && Model.nonnegative(lat.p95) && lat.p95 > 0 ? lat.p95 : null
     }
   }
-  readonly property var latencyGuides: latencyP.mean !== null
+  readonly property var latencyGuides: root.matched && latencyP.mean !== null
     ? [{ value: latencyP.mean, color: String(root.fg), alpha: 0.55 }]
     : []
   // "avg 22 · p95 26 ms": only the stats there are, the unit once.
@@ -421,7 +441,16 @@ Panel {
     var parts = []
     if (latencyP.mean !== null) parts.push("avg " + Math.round(latencyP.mean))
     if (latencyP.p95 !== null) parts.push("p95 " + Math.round(latencyP.p95))
-    return parts.length ? parts.join(" · ") + " ms" : ""
+    return parts.length ? "5m " + parts.join(" · ") + " ms" : "5m —"
+  }
+
+  readonly property string dropText: {
+    var d = root.s && root.s.sampleTs ? root.s.drop15m : null
+    if (!d || !Number.isInteger(d.samples) || d.samples < 1 || d.samples > 900) return "Dish drops —"
+    var loss = Model.nonnegative(d.ratio) && d.ratio <= 1 ? Model.fmtPct(d.ratio * 100, 2) : "—"
+    var count = Number.isSafeInteger(d.count15m) && d.count15m >= 0 ? d.count15m : "—"
+    var duration = Model.nonnegative(d.totalOutageS) && d.totalOutageS <= 900 ? Model.humanDur(d.totalOutageS) : "—"
+    return "Dish drops " + loss + " · " + count + " events · " + duration + " out"
   }
 
   // One shared y-scale for down+up so the two series are comparable, plus
@@ -452,14 +481,8 @@ Panel {
     centerOnBar: true
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(720))
-    // The dashboard's own height, capped: the card ends where its content
-    // does instead of holding a fixed height with an empty band under it.
-    // Until the daemon answers, it is sized to the two waiting lines.
-    // The cap is the card's, the shell's 32 px of padding and border
-    // included: 620 keeps the dashboard (including Controls) visible with up to
-    // 6 recent outages while still clamping to the screen via PopupCard.
-    contentHeight: panel.fittedContentHeight(
-      root.hasData ? dashColumn.implicitHeight : waitingColumn.implicitHeight, Style.space(620))
+    contentHeight: panel.fittedContentHeight(root.openingHeight, Style.space(620))
+    onContentWidthChanged: if (root.opened) Qt.callLater(root.measureDashboard)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -469,42 +492,20 @@ Panel {
       onTabRequested: function(direction) { if (root.barObj) root.barObj.switchPanelFrom(root.barIdentity, direction) }
       onTextKey: function(t) { if (t === "q" || t === "Q") root.close() }
 
-      // Waiting for the daemon.
-      Column {
-        id: waitingColumn
-        anchors.centerIn: parent
-        visible: !root.hasData
-        spacing: Style.space(8)
-
-        Text {
-          anchors.horizontalCenter: parent.horizontalCenter
-          text: "Waiting for starlinkd data…"
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: root.styleFont.subtitle
-        }
-
-        Text {
-          anchors.horizontalCenter: parent.horizontalCenter
-          text: "systemctl --user start starlinkd"
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: root.styleFont.bodySmall
-        }
-      }
-
       // Dashboard.
       Flickable {
         id: dashScroll
         anchors.fill: parent
-        visible: root.hasData
         contentWidth: width
         contentHeight: dashColumn.implicitHeight
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         interactive: contentHeight > height
+        onContentHeightChanged: {
+          if (root.ctlBusy && root.ctlResult) contentY = Math.max(0, contentHeight - height)
+          else root.scrollBy(0)
+        }
+        onHeightChanged: root.scrollBy(0)
 
         Column {
           id: dashColumn
@@ -570,7 +571,8 @@ Panel {
                     Rectangle {
                       id: alertChip
                       required property string modelData
-                      width: chipFont.advanceWidth(alertChip.modelData) + 2 * Style.space(6)
+                      width: Math.min(chipFont.advanceWidth(alertChip.modelData) + 2 * Style.space(6),
+                                      Math.max(0, heroLabels.width - heroTitle.implicitWidth - Style.space(10)))
                       implicitHeight: chipLabel.implicitHeight + Style.space(6)
                       radius: height / 2
                       color: Qt.rgba(root.warnColor.r, root.warnColor.g, root.warnColor.b, root.lightSurface ? 0.12 : 0.14)
@@ -586,10 +588,8 @@ Panel {
                         verticalAlignment: Text.AlignVCenter
                         textFormat: Text.PlainText
                         text: alertChip.modelData
-                        // No elide: the chip is as wide as this label's
-                        // measured advance, so one too long for the row is
-                        // never shortened: it runs over the title, to the
-                        // card's edge and no further.
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
                         color: root.warnColor
                         font.family: root.fontFamily
                         font.pixelSize: root.styleFont.bodySmall
@@ -602,7 +602,8 @@ Panel {
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: Model.headerSegments(root.hasData ? root.s : null).join(" · ").toUpperCase()
+                text: root.hasData ? Model.headerSegments(root.s).join(" · ").toUpperCase()
+                  : "Waiting for starlinkd data…"
                 elide: Text.ElideRight
                 color: root.dim
                 font.family: root.fontFamily
@@ -614,11 +615,13 @@ Panel {
               Text {
                 id: heroIdentity
                 width: parent.width
-                text: root.hasData && root.s.dish
-                  ? String(root.s.dish.id || "").substring(0, 8) + " · " + (root.s.dish.hw || "—")
+                text: root.s && root.s.dish
+                  ? Model.sampleLabel(root.h ? root.h.ts : root.s.sampleTs, root.nowS) + " · "
+                    + String(root.s.dish.id || "").substring(0, 8) + " · " + (root.s.dish.hw || "—")
                     + " · " + String(root.s.dish.sw || "—").split(".").slice(0, 3).join(".")
-                  : ""
+                  : "—"
                 textFormat: Text.PlainText
+                maximumLineCount: 1
                 elide: Text.ElideRight
                 color: root.dim
                 font.family: root.fontFamily
@@ -632,13 +635,13 @@ Panel {
           // peaks above it: 50 ms of latency; 100 Mbps of downlink, the order
           // of a healthy Starlink link, so an idle one sits low instead of
           // filling the plot; over the last 24 hours 100 Mbps; and 60 W.
-          Row {
+          Flow {
             width: parent.width
             spacing: Style.space(14)
 
             // Latency: framed plot with integrated drop strip + drops footer.
             Column {
-              width: (parent.width - parent.spacing) / 2
+              width: root.narrow ? parent.width : (parent.width - parent.spacing) / 2
               spacing: Style.space(3)
 
               Item {
@@ -658,6 +661,9 @@ Panel {
                   anchors.left: latTitle.right
                   anchors.leftMargin: Style.space(8)
                   anchors.baseline: latTitle.baseline
+                  anchors.right: latValue.left
+                  anchors.rightMargin: Style.space(4)
+                  elide: Text.ElideRight
                   textFormat: Text.PlainText
                   text: root.latencyGuideText
                   color: root.dim
@@ -669,7 +675,7 @@ Panel {
                   id: latValue
                   anchors.right: parent.right
                   anchors.baseline: latTitle.baseline
-                  text: Model.fmtMs(root.hasData && root.s.live ? root.s.live.latencyMs : null)
+                  text: Model.fmtMs(root.live.latencyMs)
                   textFormat: Text.PlainText
                   color: root.fg
                   font.family: root.fontFamily
@@ -680,7 +686,7 @@ Panel {
 
               Rectangle {
                 width: parent.width
-                height: Style.space(54)
+                height: Style.space(54) + root.topExtra
                 radius: root.plotRadius
                 color: root.plotBg
                 border.width: 1
@@ -705,7 +711,7 @@ Panel {
                   showGrid: true
                   gridColumns: 3
                   gridColor: root.fg
-                  showLiveDot: true
+                  showLiveDot: root.freshPlot
                   padX: 3
                 }
 
@@ -719,7 +725,7 @@ Panel {
                   anchors.bottom: dropDivider.top
                   x: 1 + Math.round((heatStrip.linkedIdx + 0.5) * (heatStrip.width / Math.max(1, heatStrip.cells ? heatStrip.cells.length : 1)))
                   width: 1
-                  color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.55)
+                  color: root.hoveredOutage && root.hoveredOutage.local ? root.dim : Commons.Color.urgent
                   z: 1
                 }
 
@@ -742,7 +748,7 @@ Panel {
                   anchors.margins: 1
                   anchors.topMargin: 0
                   height: Style.space(6)
-                  cells: root.h ? Model.clockLatencyHeat(root.h.latencyMs, root.h.dropRate, root.recentOutages, root.h.ts, root.h.intervalS, 8, root.panelNowS) : []
+                  cells: root.h ? Model.clockLatencyHeat(root.h.latencyMs, root.h.dropRate, root.recentOutages, root.h.ts, root.h.intervalS, 8) : []
                   linkedRange: root.hoveredOutage
                 }
               }
@@ -755,10 +761,7 @@ Panel {
                   id: latFooterLeft
                   anchors.left: parent.left
                   width: Math.max(0, parent.width - latFooterRight.implicitWidth - Style.space(6))
-                  text: root.hasData && root.s.drop15m
-                    ? "drops " + Model.fmtPct(root.s.drop15m.ratio * 100, 2) + " · "
-                      + (root.s.drop15m.count15m || 0) + " events · " + Model.humanDur(root.s.drop15m.totalOutageS) + " out"
-                    : ""
+                  text: root.dropText
                   textFormat: Text.PlainText
                   elide: Text.ElideRight
                   color: root.dim
@@ -781,7 +784,7 @@ Panel {
 
             // Throughput: down (fill) + up (line), keyed by colour in the header.
             Column {
-              width: (parent.width - parent.spacing) / 2
+              width: root.narrow ? parent.width : (parent.width - parent.spacing) / 2
               spacing: Style.space(3)
 
               Item {
@@ -804,7 +807,9 @@ Panel {
                   anchors.right: parent.right
                   anchors.baseline: thrTitle.baseline
                   textFormat: Text.PlainText
-                  text: root.hasData && root.s.live ? "↑" + Model.fmtMbps(root.s.live.upMbps) : ""
+                  text: "↑" + Model.fmtMbps(root.live.upMbps)
+                  width: Math.max(0, Math.min(implicitWidth, (parent.width - thrTitle.width - Style.space(12)) / 2))
+                  elide: Text.ElideRight
                   color: root.upColor
                   font.family: root.fontFamily
                   font.pixelSize: root.styleFont.body
@@ -817,7 +822,9 @@ Panel {
                   anchors.rightMargin: Style.space(6)
                   anchors.baseline: thrTitle.baseline
                   textFormat: Text.PlainText
-                  text: root.hasData && root.s.live ? "↓" + Model.fmtMbps(root.s.live.downMbps) : ""
+                  text: "↓" + Model.fmtMbps(root.live.downMbps)
+                  width: Math.max(0, Math.min(implicitWidth, parent.width - thrTitle.width - thrUp.width - Style.space(12)))
+                  elide: Text.ElideRight
                   color: Commons.Color.accent
                   font.family: root.fontFamily
                   font.pixelSize: root.styleFont.body
@@ -827,7 +834,7 @@ Panel {
 
               Rectangle {
                 width: parent.width
-                height: Style.space(54)
+                height: Style.space(54) + root.topExtra
                 radius: root.plotRadius
                 color: root.plotBg
                 border.width: 1
@@ -846,7 +853,7 @@ Panel {
                   showGrid: true
                   gridColumns: 3
                   gridColor: root.fg
-                  showLiveDot: true
+                  showLiveDot: root.freshPlot
                   padX: 3
                 }
 
@@ -876,7 +883,7 @@ Panel {
                   id: thrFooterLeft
                   anchors.left: parent.left
                   width: Math.max(0, parent.width - thrFooterRight.implicitWidth - Style.space(6))
-                  text: root.throughputPeakText
+                  text: root.throughputPeakText || "peak —"
                   textFormat: Text.PlainText
                   elide: Text.ElideRight
                   color: root.dim
@@ -899,13 +906,13 @@ Panel {
           }
 
           // ---- Last 24h | Power grid ----
-          Row {
+          Flow {
             width: parent.width
             spacing: Style.space(14)
 
             GraphSection {
               readonly property int dayBins: width > Style.space(420) ? 96 : 48
-              width: root.hasPower ? (parent.width - parent.spacing) / 2 : parent.width
+              width: root.hasPower && !root.narrow ? (parent.width - parent.spacing) / 2 : parent.width
               title: "Last 24h"
               // The window's average and peak (Model.fmtDaySummary), or a
               // dash. The live rate is the throughput header's, not here too.
@@ -919,9 +926,10 @@ Panel {
               autoScale: true
               maxValue: 100
               plotHeight: 50
+              extraHeight: root.dayExtra
               gridColumns: 4
               scaleUnit: "Mbps"
-              emptyText: root.dayStats && root.dayStats.peak === null ? "no active traffic in last 24h" : ""
+              emptyText: !root.daySamples ? "No data" : root.dayStats.peak === null ? "No active traffic" : ""
               axisTicks: root.hasPower
                 ? ["-24h", "-12h", "now"]
                 : ["-24h", "-18h", "-12h", "-6h", "now"]
@@ -929,26 +937,27 @@ Panel {
 
             GraphSection {
               visible: root.hasPower
-              width: (parent.width - parent.spacing) / 2
+              width: root.narrow ? parent.width : (parent.width - parent.spacing) / 2
               title: "Power"
               // A reading above zero only: an unmetered dish is a dash, never
               // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
-              valueText: Model.fmtW(root.hasData && root.s.live && Model.num(root.s.live.powerW) > 0
-                ? root.s.live.powerW : null)
+              valueText: Model.fmtW(root.freshPlot ? root.live.powerW : null)
               series: Model.decimate(root.h ? root.h.powerW : [], Math.max(1, width))
               autoScale: true
               maxValue: 60
               plotHeight: 50
+              extraHeight: root.narrow ? 0 : root.dayExtra
               area: true
-              showLiveDot: true
+              showLiveDot: root.freshPlot
               gridColumns: 3
               scaleUnit: "W"
-              axisTicks: ["-15m", "-10m", "-5m", "now"]
+              axisTicks: ["-15m", "-10m", "-5m", root.h ? Model.fmtClock(root.h.ts, true) : "—"]
             }
           }
 
           // ---- Outages (compact; newest first) ----
           Column {
+            id: outageSection
             width: parent.width
             spacing: Style.space(2)
             visible: root.recentOutages.length > 0
@@ -966,7 +975,7 @@ Panel {
 
               Text {
                 anchors.baseline: outTitle.baseline
-                text: root.recentOutages.length + " recent"
+                text: Math.min(root.recentOutages.length, 6) + " of " + root.recentOutages.length + " · 24h"
                 textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.fontFamily
@@ -1013,7 +1022,7 @@ Panel {
                 var list = root.recentOutages.slice(0, 6)
                 var longest = ""
                 for (let i = 0; i < list.length; i++) {
-                  const s = list[i].ongoing ? "ongoing" : Model.humanDur(list[i].durS)
+                  const s = Model.humanDur(list[i].durS) + (list[i].ongoing ? " ongoing" : "")
                   if (s.length > longest.length) longest = s
                 }
                 return longest
@@ -1027,12 +1036,12 @@ Panel {
                 id: outRow
                 required property var modelData
                 readonly property real refNow: root.panelNowS
-                readonly property real colGap: Style.space(16)
+                readonly property real colGap: Style.space(root.narrow ? 5 : 16)
                 readonly property real agoW: Math.ceil(outAgoMetrics.advanceWidth) + Style.space(2)
                 readonly property real durW: Math.ceil(outDurMetrics.advanceWidth) + Style.space(2)
                 readonly property real causeW: Math.min(
                   Math.ceil(outCauseMetrics.advanceWidth) + Style.space(2),
-                  Math.max(Style.space(90), parent.width - agoW - durW - colGap * 2 - Style.space(23)))
+                  Math.max(0, parent.width - agoW - durW - colGap * 2 - Style.space(23)))
                 width: Math.min(parent.width, Style.space(23) + causeW + colGap * 2 + agoW + durW)
                 implicitHeight: outCause.implicitHeight + Style.space(2)
                 radius: Math.min(Style.cornerRadius, Style.space(3))
@@ -1048,7 +1057,7 @@ Panel {
                   width: Style.space(5)
                   height: width
                   radius: width / 2
-                  color: outRow.modelData.leftNetwork
+                  color: outRow.modelData.local
                     ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.36)
                     : Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.90)
                 }
@@ -1088,7 +1097,7 @@ Panel {
                   anchors.baseline: outCause.baseline
                   width: outRow.durW
                   horizontalAlignment: Text.AlignLeft
-                  text: outRow.modelData.ongoing ? "ongoing" : Model.humanDur(outRow.modelData.durS)
+                  text: Model.humanDur(outRow.modelData.durS) + (outRow.modelData.ongoing ? " ongoing" : "")
                   textFormat: Text.PlainText
                   color: root.fg
                   font.family: root.fontFamily
@@ -1100,30 +1109,31 @@ Panel {
                   anchors.fill: parent
                   hoverEnabled: true
                   acceptedButtons: Qt.NoButton
-                  onEntered: {
-                    root.hoveredOutage = {
-                      start: outRow.modelData.start,
-                      end: outRow.modelData.end,
-                      leftNetwork: !!outRow.modelData.leftNetwork,
-                      ongoing: !!outRow.modelData.ongoing
-                    }
-                  }
+                  onEntered: root.hoveredOutage = outRow.modelData
                   onExited: {
                     if (root.hoveredOutage && root.hoveredOutage.start === outRow.modelData.start)
                       root.hoveredOutage = null
                   }
+                }
+                PanelToolTip {
+                  visible: root.opened && outHover.containsMouse
+                  fontFamily: root.fontFamily
+                  width: Math.min(implicitWidth, dashScroll.width)
+                  text: Model.plain(outRow.modelData.label) + " · " + Model.fmtClock(outRow.modelData.start, true)
+                    + "–" + Model.fmtClock(outRow.modelData.end, true)
+                    + (outRow.modelData.local ? "\nObserved here; not a confirmed dish outage." : "\nReported by this dish.")
                 }
               }
             }
           }
 
           // ---- Obstruction | Connection side by side ----
-          Row {
+          Flow {
             width: parent.width
             spacing: Style.space(10)
 
             Column {
-              width: parent.width * 0.55 - parent.spacing / 2
+              width: root.narrow ? parent.width : parent.width * 0.55 - parent.spacing / 2
               spacing: Style.space(3)
 
               PanelSectionHeader {
@@ -1154,12 +1164,12 @@ Panel {
                   spacing: 0
 
                   Repeater {
-                    model: root.hasData && root.s.obs ? [
-                      { label: "Obstructed", value: Model.fmtPct(root.s.obs.fraction * 100, 2) },
-                      { label: "Time obstructed", value: Model.humanDur(root.s.obs.timeObstructedS) },
-                      { label: "Valid for", value: Model.humanDur(root.s.obs.validS) },
-                      { label: "Field of view", value: "θ ≤ " + (root.map ? root.map.maxThetaDeg : 90) + "°" }
-                    ] : []
+                    model: [
+                      { label: "Obstructed", value: Model.nonnegative(root.obs.fraction) && root.obs.fraction <= 1 ? Model.fmtPct(root.obs.fraction * 100, 2) : "—" },
+                      { label: "Time obstructed", value: Model.nonnegative(root.obs.timeObstructedS) ? Model.humanDur(root.obs.timeObstructedS) : "—" },
+                      { label: "Valid for", value: Model.nonnegative(root.obs.validS) ? Model.humanDur(root.obs.validS) : "—" },
+                      { label: "Field of view", value: root.map ? "θ ≤ " + root.map.maxThetaDeg + "°" : "—" }
+                    ]
 
                     KVRow {
                       required property var modelData
@@ -1173,7 +1183,7 @@ Panel {
             }
 
             Column {
-              width: parent.width * 0.45 - parent.spacing / 2
+              width: root.narrow ? parent.width : parent.width * 0.45 - parent.spacing / 2
               spacing: Style.space(3)
 
               PanelSectionHeader {
@@ -1185,29 +1195,28 @@ Panel {
               Column {
                 width: parent.width
                 spacing: 0
-                visible: !!(root.hasData && root.s.geo)
 
                 KVRow {
                   small: true
                   label: "IP"
-                  value: root.hasData && root.s.geo ? String(root.s.geo.ip || "—") : ""
+                  value: root.hasData && root.s.geo ? String(root.s.geo.ip || "—") : "—"
                 }
                 KVRow {
                   small: true
                   label: "Exit"
-                  value: root.hasData && root.s.geo ? (Model.geoPlace(root.s.geo) || "—") : ""
+                  value: root.hasData && root.s.geo ? (Model.geoPlace(root.s.geo) || "—") : "—"
                 }
                 KVRow {
                   small: true
                   label: "Carrier"
                   value: root.hasData && root.s.geo
                     ? (root.s.geo.org ? String(root.s.geo.org) : "—") + (root.s.geo.asn ? " (" + root.s.geo.asn + ")" : "")
-                    : ""
+                    : "—"
                 }
 
                 Text {
                   width: parent.width
-                  text: "approximate egress"
+                  text: root.hasData && root.s.geo ? "approximate egress" : "no egress data yet"
                   textFormat: Text.PlainText
                   elide: Text.ElideRight
                   color: root.dim
@@ -1216,43 +1225,36 @@ Panel {
                 }
               }
 
-              Text {
-                visible: !(root.hasData && root.s.geo)
-                width: parent.width
-                text: "no egress data yet"
-                textFormat: Text.PlainText
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: root.styleFont.bodySmall
-              }
             }
           }
 
           // ---- Usage / availability grid ----
-          Row {
+          Flow {
             width: parent.width
-            spacing: Style.space(12)
+            spacing: Style.space(8)
 
             UsageCell {
-              width: (parent.width - 2 * parent.spacing) * 0.32
-              label: "Today"
-              value: root.hasData && root.s.usage
-                ? "↓ " + Model.fmtGB(root.s.usage.downGB) + " ↑ " + Model.fmtGB(root.s.usage.upGB) : ""
+              width: root.narrow ? parent.width : Math.floor((parent.width - 2 * parent.spacing) * 0.28)
+              label: "Today" + Model.coverageLabel(root.s, root.usage, false)
+              value: Model.usageText(root.usage, false)
+              tip: Model.coverageTip(root.s, root.usage, false)
             }
 
             UsageCell {
-              width: (parent.width - 2 * parent.spacing) * 0.32
-              label: "All-time"
-              value: root.hasData && root.s.usage
-                ? "↓ " + Model.fmtGB(root.s.usage.allTimeDownGB) + " ↑ " + Model.fmtGB(root.s.usage.allTimeUpGB) : ""
+              width: root.narrow ? parent.width : Math.floor((parent.width - 2 * parent.spacing) * 0.38)
+              label: "All-time" + (root.usage ? " since " + Model.localDate(root.usage.since) : "")
+              value: Model.usageText(root.usage, true) + Model.coverageLabel(root.s, root.usage, true)
+              tip: Model.coverageTip(root.s, root.usage, true)
             }
 
-            // 36 %: the widest cell, so "99.5% today / 100.0% session" fits.
             UsageCell {
-              width: (parent.width - 2 * parent.spacing) * 0.36
-              label: "Avail"
-              value: root.hasData && root.s.avail
-                ? Model.fmtPct(root.s.avail.todayPct, 1) + " today / " + Model.fmtPct(root.s.avail.sessionPct, 1) + " session" : ""
+              width: root.narrow ? parent.width : Math.floor((parent.width - 2 * parent.spacing) * 0.34)
+              label: "Availability · observed"
+              value: Model.observedPct(root.avail.todayPct, root.avail.todayS) + " today / "
+                + Model.observedPct(root.avail.sessionPct, root.avail.sessionS) + " session"
+              tip: "Online during observed time only. Gaps are unknown.\nToday: "
+                + (root.avail.todayS > 0 ? Model.humanDur(root.avail.todayS) : "—")
+                + " · this watch: " + (root.avail.sessionS > 0 ? Model.humanDur(root.avail.sessionS) : "—")
             }
           }
 
@@ -1261,12 +1263,14 @@ Panel {
             width: parent.width
             spacing: Style.space(3)
 
-            Row {
+            Flow {
+              width: parent.width
               spacing: Style.space(8)
 
               PanelSectionHeader {
-                anchors.verticalCenter: parent.verticalCenter
                 text: "Controls"
+                height: confirmProbe.implicitHeight
+                verticalAlignment: Text.AlignVCenter
                 foreground: root.fg
                 fontFamily: root.fontFamily
               }
@@ -1276,16 +1280,19 @@ Panel {
                 model: [
                   { action: "stow", title: "Stow", drops: true },
                   { action: "unstow", title: "Unstow", drops: false },
-                  { action: "reboot", title: "Reboot", drops: true }
+                  { action: "reboot", title: "Reboot", drops: true },
+                  { action: "reset-usage", title: "Clear prior days", drops: false }
                 ]
 
                 Button {
                   required property var modelData
                   readonly property bool armed: root.armedAction === modelData.action
-                  // Sized for the armed label, the longest one, so arming a
-                  // button moves nothing under the pointer.
-                  width: confirmProbe.implicitWidth
+                  readonly property bool resetUsage: modelData.action === "reset-usage"
+                  width: resetUsage ? Math.max(confirmProbe.implicitWidth, resetProbe.implicitWidth) : confirmProbe.implicitWidth
                   text: armed ? "Confirm?" : modelData.title
+                  tooltipText: resetUsage ? "Keep Today. All-time for this dish starts at local midnight." : ""
+                  enabled: root.canControl && !root.ctlBusy && (!resetUsage || root.guard !== "")
+                  opacity: enabled ? 1 : 0.5
                   fontSize: root.styleFont.bodySmall
                   fontFamily: root.fontFamily
                   bordered: true
@@ -1295,11 +1302,7 @@ Panel {
                   foreground: armed || modelData.drops ? Commons.Color.urgent : root.fg
                   accent: armed ? Commons.Color.urgent : Commons.Color.accent
                   active: armed
-                  onClicked: {
-                    if (root.ctlBusy) return
-                    if (!armed) root.armedAction = modelData.action
-                    else root.runCtl(modelData.action)
-                  }
+                  onClicked: root.controlClick(modelData.action)
                 }
               }
             }
@@ -1321,10 +1324,16 @@ Panel {
   }
 
   Timer {
+    id: confirmTimeout
     interval: 4000
-    running: root.armedAction !== ""
     repeat: false
-    onTriggered: root.armedAction = ""
+    onTriggered: root.disarm()
+  }
+
+  Timer {
+    id: ctlTimeout
+    interval: 10000
+    onTriggered: root.finishCtl(root.activeCtl, false)
   }
 
   Timer {
@@ -1333,9 +1342,9 @@ Panel {
     repeat: true
     triggeredOnStart: true
     onTriggered: {
-      root.panelNowS = Math.floor(Date.now() / 1000)
+      root.panelNowS = Date.now() / 1000
+      root.refreshRecentOutages()
       root.reloadHist()
-      root.reloadEvents()
       root.reloadDay()
     }
   }
@@ -1349,80 +1358,18 @@ Panel {
 
   Process {
     id: ctlLink
+    property string pending: ""
     command: []
+    onRunningChanged: if (!running && pending) Qt.callLater(function() {
+      if (!ctlLink.running && ctlLink.pending) root.notifyPanel(ctlLink.pending)
+    })
   }
 
   // No read here logs a failure: a missing file is normal — hist.json
   // until the daemon's first dashboard-open tick, today's day file until
   // the first minute of the day has been written, yesterday's on a fresh
   // install — and Quickshell would log a load error on every such reload.
-  FileView { id: histFile; path: root.stateDir + "/hist.json"; blockLoading: true; printErrors: false }
-  // events.jsonl is read asynchronously out-of-process via `starlinkd read-events`
-  // so an oversized or non-regular path can never block the shared shell GUI
-  // thread. Wait for both onExited and StdioCollector.onStreamFinished because
-  // Quickshell can emit them in either order.
-  Process {
-    id: eventsProc
-    property int gen: 0
-    property bool active: false
-    property bool exited: false
-    property bool streamDone: false
-    property int exitCode: -1
-    property int exitStatus: -1
-    command: []
-    // qmllint disable incompatible-type
-    environment: ({ STARLINKD_STATE_DIR: root.stateDir })
-    // qmllint enable incompatible-type
-    function maybeFinish() {
-      if (!active || !exited || !streamDone) return
-      var runGen = gen
-      var ok = exitCode === 0 && exitStatus === 0
-      var text = eventsStdout.text
-      active = false
-      exited = false
-      streamDone = false
-      exitCode = -1
-      exitStatus = -1
-      if (!root.opened || runGen !== root.eventsReadGen) return
-      root.applyEventsRaw(ok ? text : "", ok)
-    }
-    stdout: StdioCollector {
-      id: eventsStdout
-      waitForEnd: true
-      onStreamFinished: {
-        eventsProc.streamDone = true
-        eventsProc.maybeFinish()
-      }
-    }
-    onExited: function(exitCode, exitStatus) {
-      eventsProc.exitCode = exitCode
-      eventsProc.exitStatus = exitStatus === undefined ? 0 : exitStatus
-      eventsProc.exited = true
-      eventsProc.maybeFinish()
-    }
-    // Quickshell reports FailedToStart via runningChanged(false) without
-    // emitting exited or streamFinished. Defer via Qt.callLater so any
-    // normal-exit signals queued in the same tick settle first; only a true
-    // start failure clears active and fails closed so later ticks can recover.
-    onRunningChanged: {
-      if (!running && active && !exited && !streamDone) {
-        const runGen = eventsProc.gen
-        Qt.callLater(function() {
-          if (!eventsProc.running && eventsProc.active && eventsProc.gen === runGen
-              && !eventsProc.exited && !eventsProc.streamDone) {
-            eventsProc.active = false
-            eventsProc.exited = false
-            eventsProc.streamDone = false
-            eventsProc.exitCode = -1
-            eventsProc.exitStatus = -1
-            if (root.opened && runGen === root.eventsReadGen) {
-              root.applyEventsRaw("", false)
-            }
-          }
-        })
-      }
-    }
-  }
+  FileView { id: histFile; path: root.stateDir + "/hist.json"; preload: false; blockAllReads: true; printErrors: false }
   // The day files are read as the bar widget reads status.json (its "One
   // status reader per source"): preload off and blockAllReads on, so a
   // reload()+text() pair is one synchronous read of the file as it is now,
@@ -1432,41 +1379,50 @@ Panel {
   // parsed the other day's file, which validDay refuses, for a tick.
   FileView { id: dayFile; path: root.dayPath; preload: false; blockAllReads: true; printErrors: false }
   FileView { id: prevDayFile; path: root.prevDayPath; preload: false; blockAllReads: true; printErrors: false }
+  FileView { id: olderDayFile; preload: false; blockAllReads: true; printErrors: false }
 
-  Process {
-    id: ctl
-    property string action: ""
-    command: []
-    // STARLINKD_STATE_DIR, as in the bar widget's hostSet: the controls read
-    // config.json for their target, so the CLI is pointed at the directory
-    // this panel reads.
-    // qmllint disable incompatible-type
-    environment: ({ STARLINKD_STATE_DIR: root.stateDir })
-    // qmllint enable incompatible-type
-    stdout: StdioCollector { onStreamFinished: root.ctlOutput = text.trim() }
-    stderr: StdioCollector { onStreamFinished: root.ctlErrText = text.trim() }
-    onExited: function(exitCode) {
-      root.ctlBusy = false
-      root.ctlFailed = exitCode !== 0
-      root.ctlResult = exitCode === 0
-        ? (root.ctlOutput !== "" ? root.ctlOutput : "Done")
-        : (root.ctlErrText !== "" ? root.ctlErrText
-                                  : "Failed (exit " + exitCode + ")")
+  // Per invocation: a late exit or stream belongs only to its own process.
+  Component {
+    id: controlProcess
+    Process {
+      id: ctl
+      property bool reset: false
+      property bool obsolete: false
+      property string day: ""
+      property string errorText: ""
+      // qmllint disable incompatible-type
+      environment: ({ STARLINKD_STATE_DIR: root.stateDir })
+      // qmllint enable incompatible-type
+      stderr: StdioCollector { onStreamFinished: ctl.errorText = text.trim().substring(0, 256) }
+      onExited: function(exitCode, exitStatus) {
+        root.finishCtl(ctl, exitCode === 0 && exitStatus === 0)
+      }
+      // FailedToStart can emit only runningChanged; normal exit signals
+      // finish first within this same event-loop turn.
+      onRunningChanged: if (!running) Qt.callLater(function() {
+        if (ctl && root.activeCtl === ctl && !ctl.running) root.finishCtl(ctl, false)
+      })
     }
   }
 
-  // One usage figure: a dim label and a bold value on one line, as every
-  // other label/value pair in the panel; the value elides when the cell is
-  // too narrow for it.
-  component UsageCell: Row {
+  component UsageCell: Column {
     id: cell
     property string label: ""
     property string value: ""
 
-    spacing: Style.space(4)
+    property string tip: ""
+    spacing: Style.space(1)
+    HoverHandler { id: usageHover }
+    PanelToolTip {
+      visible: root.opened && usageHover.hovered && cell.tip !== ""
+      fontFamily: root.fontFamily
+      width: Math.min(implicitWidth, dashScroll.width)
+      text: Model.plain(cell.tip)
+    }
 
     Text {
-      id: cellLabel
+      width: cell.width
+      elide: Text.ElideRight
       textFormat: Text.PlainText
       text: cell.label
       color: root.dim
@@ -1475,11 +1431,10 @@ Panel {
     }
 
     Text {
-      anchors.baseline: cellLabel.baseline
       textFormat: Text.PlainText
       text: cell.value
       elide: Text.ElideRight
-      width: Math.max(0, Math.min(implicitWidth, cell.width - cellLabel.width - cell.spacing))
+      width: cell.width
       color: root.fg
       font.family: root.fontFamily
       font.pixelSize: root.styleFont.bodySmall
@@ -1512,6 +1467,7 @@ Panel {
     property bool autoScale: false
     property real maxValue: 100
     property int plotHeight: 40
+    property int extraHeight: 0
     property bool area: true
     property bool showLiveDot: false
     property int gridColumns: 0
@@ -1558,7 +1514,7 @@ Panel {
 
     Rectangle {
       width: parent.width
-      height: Style.space(gs.plotHeight)
+      height: Style.space(gs.plotHeight) + gs.extraHeight
       radius: root.plotRadius
       color: root.plotBg
       border.width: 1
@@ -1646,7 +1602,7 @@ Panel {
     Item {
       visible: gs.axisTicks && gs.axisTicks.length > 0
       width: parent.width
-      height: visible ? axisProbe.implicitHeight : 0
+      height: axisProbe.implicitHeight
 
       Text {
         id: axisProbe
@@ -1690,7 +1646,7 @@ Panel {
 
     Text {
       id: kvLabel
-      width: parent.width - kvValue.implicitWidth - Style.space(8)
+      width: Math.max(0, Math.min(implicitWidth, parent.width * 0.57))
       text: kv.label
       textFormat: Text.PlainText
       elide: Text.ElideRight
@@ -1703,6 +1659,9 @@ Panel {
     Text {
       id: kvValue
       anchors.right: parent.right
+      width: Math.max(0, Math.min(implicitWidth, parent.width - kvLabel.width - Style.space(8)))
+      maximumLineCount: 1
+      elide: Text.ElideRight
       text: kv.value
       textFormat: Text.PlainText
       color: root.fg
@@ -1725,9 +1684,7 @@ Panel {
     property color trackColor: root.fg
     property int hoverIdx: -1
     property real hoverX: 0
-    readonly property real linkedEnd: linkedRange
-      ? (linkedRange.ongoing ? Math.max(linkedRange.start + 1, root.panelNowS) : linkedRange.end)
-      : 0
+    readonly property real linkedEnd: linkedRange ? linkedRange.end : 0
     readonly property var linkedSpan: {
       if (!linkedRange) return null
       var list = flags || []
@@ -1744,7 +1701,7 @@ Panel {
       return first >= 0 ? { first: first, last: last } : null
     }
     readonly property real linkedCenterIdx: linkedSpan ? (linkedSpan.first + linkedSpan.last + 1) * 0.5 : -1
-    readonly property bool linkedIsNoData: !!(linkedRange && linkedRange.leftNetwork)
+    readonly property bool linkedIsNoData: !!(linkedRange && linkedRange.local)
     readonly property string hoverText: {
       var list = flags || []
       if (hoverIdx < 0 || hoverIdx >= list.length) return ""
@@ -1765,6 +1722,7 @@ Panel {
     Connections {
       target: root
       function onOpenedChanged() { if (!root.opened) strip.hoverIdx = -1 }
+      function onWatchChanged() { strip.hoverIdx = -1 }
     }
 
     function rgbaCss(c, a) {
@@ -1811,7 +1769,7 @@ Panel {
           const le = list[j]
           if (le && typeof le === "object" && le.startTs !== null && le.endTs !== null
               && linkedRange.start < le.endTs && linkedEndTs > le.startTs) {
-            const isNoData = le.state === 1 || (linkedRange.leftNetwork && le.state !== 2)
+            const isNoData = le.state === 1 || linkedRange.local
             ctx.fillStyle = isNoData ? rgbaCss(trackColor, 0.48) : rgbaCss(alertColor, 1.0)
             ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
             ctx.strokeRect(j * cellW + 0.5, 0.5, Math.max(3, Math.ceil(cellW) - 1), Math.max(1, height - 1))
@@ -1841,7 +1799,8 @@ Panel {
       delay: 100
       timeout: -1
       fontFamily: root.fontFamily
-      text: strip.hoverText
+      text: Model.plain(strip.hoverText)
+      width: Math.min(implicitWidth, dashScroll.width)
       x: Math.max(0, Math.min(strip.width - width, strip.hoverX - width / 2))
       y: -height - Style.space(6)
     }
@@ -1861,9 +1820,7 @@ Panel {
     property color trackColor: root.fg
     property int hoverIdx: -1
     property real hoverX: 0
-    readonly property real linkedEnd: linkedRange
-      ? (linkedRange.ongoing ? Math.max(linkedRange.start + 1, root.panelNowS) : linkedRange.end)
-      : 0
+    readonly property real linkedEnd: linkedRange ? linkedRange.end : 0
     readonly property int linkedIdx: {
       if (!linkedRange) return -1
       var list = cells || []
@@ -1897,6 +1854,7 @@ Panel {
     Connections {
       target: root
       function onOpenedChanged() { if (!root.opened) strip.hoverIdx = -1 }
+      function onWatchChanged() { strip.hoverIdx = -1 }
     }
 
     function rgbaCss(c, a) {
@@ -1929,6 +1887,9 @@ Panel {
         if (c.outage) {
           ctx.fillStyle = rgbaCss(alertColor, 0.95)
           ctx.fillRect(cx, 0, Math.max(drawW, Math.ceil(cellW)), height)
+        } else if (c.cause) {
+          ctx.fillStyle = rgbaCss(trackColor, 0.24)
+          ctx.fillRect(cx, 0, drawW, height)
         } else if (c.drop > 0) {
           ctx.fillStyle = rgbaCss(alertColor, 0.72)
           ctx.fillRect(cx, 0, drawW, height)
@@ -1951,7 +1912,7 @@ Panel {
           const lc = list[j]
           if (lc && lc.startTs !== null && lc.endTs !== null
               && linkedRange.start < lc.endTs && linkedEndTs > lc.startTs) {
-            ctx.fillStyle = rgbaCss(alertColor, 1.0)
+            ctx.fillStyle = linkedRange.local ? rgbaCss(trackColor, 0.48) : rgbaCss(alertColor, 1.0)
             ctx.fillRect(j * cellW, 0, Math.max(drawW, Math.ceil(cellW)), height)
             ctx.strokeRect(j * cellW + 0.5, 0.5, Math.max(3, Math.ceil(cellW) - 1), Math.max(1, height - 1))
           }
@@ -1980,7 +1941,8 @@ Panel {
       delay: 100
       timeout: -1
       fontFamily: root.fontFamily
-      text: strip.hoverText
+      text: Model.plain(strip.hoverText)
+      width: Math.min(implicitWidth, dashScroll.width)
       x: Math.max(0, Math.min(strip.width - width, strip.hoverX - width / 2))
       y: -height - Style.space(6)
     }
