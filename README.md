@@ -225,7 +225,12 @@ route change can trigger a short status probe (every 2 s for 30 s).
 
 Opening the dashboard tells `starlinkd` to refresh immediately and poll fast
 (`starlinkd panel open` over a small Unix socket); closing it ends the fast
-polling lease. Off-network detection uses the exact dish gRPC target
+polling lease. While the dashboard is open, the widget also rereads status as
+soon as `starlinkd` publishes it, so the dashboard and the bar readout follow
+the daemon's publications whatever the bar refresh interval is; a 2 s refresh
+is the fallback should a publication's signal be missed. Closed, the bar reads
+on its own interval and watches nothing. Off-network detection uses the exact
+dish gRPC target
 answering back *as a Starlink dish* (dish device info present; a cable modem
 squatting on that address does not count) and the egress carrier (`AS14593`
 via `ifconfig.co`; the dish LAN subnet is deliberately not a signal — router

@@ -10,8 +10,9 @@ import qs.Ui
 import "Model.js" as Model
 
 // Starlink dashboard. status.json flows in from the bar widget (injected as
-// `status`); hist.json is read ONLY while the panel is open (on open + 2s),
-// from the daemon's state dir as the bar widget resolved it.
+// `status`); hist.json is read ONLY while the panel is open (on open, when
+// the daemon publishes a status, and every 2 s as the fallback), from the
+// daemon's state dir as the bar widget resolved it.
 Panel {
   id: root
   moduleName: "io.github.nulluserid.dishy"
@@ -133,15 +134,13 @@ Panel {
   // and not on every 2 s reload, whose parse yields a fresh, identical array.
   property var h: null
   property var map: null
-  property bool resyncHistory: false
+  // Runs only inside a refresh, right after the status reread it pairs with
+  // (refreshOpen). The daemon renames history over before status, so a
+  // publication is a consistent pair by the time its status is read. The bar
+  // can still be a tick out of phase with the daemon — a status read that
+  // lands between the two renames — and a mismatch is retried on the next
+  // refresh; never loop over either file.
   function reloadHist() {
-    // The bar and the daemon can be a tick out of phase indefinitely.
-    // After a mismatch, sample the small status file beside the next
-    // scheduled history read; never loop over either file.
-    if (root.resyncHistory) {
-      root.resyncHistory = false
-      root.refreshStatus()
-    }
     if (!root.opened) return
     if (!root.s || !root.s.histRevision || !root.s.sampleTs) {
       root.h = null
@@ -158,7 +157,6 @@ Panel {
       // after it — both as unreadable, so the loops over h scale with the
       // ring, never with the file.
       const file = Model.parseBounded(histFile.text(), Model.MAX_HIST_CHARS)
-      root.resyncHistory = !!file && !Model.matchesHist(file, root.s)
       candidate = Model.validHist(file, root.s)
     } catch (e) { }
     // During publication a newer file can precede its status. Leave a
@@ -290,7 +288,7 @@ Panel {
     root.recentOutages = []
     root.h = null
     root.map = null
-    root.resyncHistory = false
+    root.refreshedFor = null
     root.dayData = null
     root.prevDayData = null
     root.prevDayLoadedPath = ""
@@ -303,6 +301,58 @@ Panel {
   function refreshStatus() {
     if (root.hostWidget) root.hostWidget.refreshStatus()
     root.panelNowS = Date.now() / 1000
+  }
+
+  // ---- refresh while open ----
+  // The status the last refresh loaded for: source, watch, revision, sample
+  // time and poll time. A refresh that meets the same status again — the 2 s
+  // tick after a publication it has just displayed — only retries a
+  // hist.json that did not match; it does not parse the day file a second
+  // time.
+  property var refreshedFor: null
+  function statusKey() {
+    var s = root.s
+    return s ? [root.watch, s.histRevision, s.sampleTs, s.ts].join("\n") : ""
+  }
+
+  // One guarded refresh while the panel is open. The status reread comes
+  // first, through the bar widget's refreshStatus (a read, never a settings
+  // push), then what depends on it in the same call: the recent outages, the
+  // history matching that status, and the day data. The opening height is not
+  // measured again — it was latched on open, and later data scrolls.
+  function refreshOpen() {
+    if (!root.opened) return
+    root.refreshStatus()
+    root.refreshRecentOutages()
+    var key = root.statusKey()
+    var same = key === root.refreshedFor
+    root.refreshedFor = key
+    root.reloadHist()
+    if (!same) root.reloadDay()
+  }
+
+  // The daemon published a status.json while the panel is open (the bar
+  // widget's watcher raised statusPublished). One publication can raise more
+  // than one change signal, so they coalesce into one refresh on the next
+  // turn of the event loop, and that refresh belongs to the source and watch
+  // it was queued for: it is dropped once the panel has closed, or either
+  // has changed.
+  property string refreshKey: ""
+  function queueRefresh() {
+    if (!root.opened) return
+    root.refreshKey = root.stateDir + "\n" + root.watch
+    Qt.callLater(root.runQueuedRefresh)
+  }
+  function runQueuedRefresh() {
+    var key = root.refreshKey
+    root.refreshKey = ""
+    if (!root.opened || key !== root.stateDir + "\n" + root.watch) return
+    root.refreshOpen()
+  }
+
+  Connections {
+    target: root.hostWidget
+    function onStatusPublished() { root.queueRefresh() }
   }
 
   function controlClick(action) {
@@ -939,16 +989,24 @@ Panel {
               visible: root.hasPower
               width: root.narrow ? parent.width : (parent.width - parent.spacing) / 2
               title: "Power"
-              // A reading above zero only: an unmetered dish is a dash, never
-              // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
-              valueText: Model.fmtW(root.freshPlot ? root.live.powerW : null)
+              // Status's own reading (Model.livePowerW), not the chart's: the
+              // bar reads status on its own timer, so the chart trails by a
+              // revision between reads and valid watts must not blank until
+              // it catches up. Above zero only: an unmetered dish is a dash,
+              // never "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon
+              // wrote 0).
+              valueText: Model.fmtW(Model.livePowerW(root.s, root.nowS))
               series: Model.decimate(root.h ? root.h.powerW : [], Math.max(1, width))
               autoScale: true
               maxValue: 60
               plotHeight: 50
               extraHeight: root.narrow ? 0 : root.dayExtra
               area: true
-              showLiveDot: root.freshPlot
+              // The live dot follows the number's rule: a missing latest sample
+              // (a firmware gap) is no current reading, and the chart must not
+              // mark an earlier or averaged one as live beside the dash. The
+              // line itself stays, gaps included.
+              showLiveDot: root.freshPlot && Model.livePowerW(root.s, root.nowS) !== null
               gridColumns: 3
               scaleUnit: "W"
               axisTicks: ["-15m", "-10m", "-5m", root.h ? Model.fmtClock(root.h.ts, true) : "—"]
@@ -1341,11 +1399,12 @@ Panel {
     running: root.opened
     repeat: true
     triggeredOnStart: true
+    // The fallback for a publication whose change signal did not arrive, and
+    // the panel's clock: ages, expiry and the stale indicators advance on
+    // every tick. A tick that meets the same status again is one small read.
     onTriggered: {
       root.panelNowS = Date.now() / 1000
-      root.refreshRecentOutages()
-      root.reloadHist()
-      root.reloadDay()
+      root.refreshOpen()
     }
   }
 

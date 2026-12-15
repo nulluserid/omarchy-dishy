@@ -207,6 +207,21 @@ function liveValues(s) {
   }
 }
 
+// The live power reading in watts, or null: the one rule the bar tooltip
+// and the panel's Power card both print by, so they cannot drift. It reads
+// status alone, never the chart's revision match — the bar reads status.json
+// on its own timer, so the chart routinely trails by a revision, and watts
+// already in a valid snapshot must not blank until it catches up. A
+// validated snapshot counts only while its poll succeeded, its watts are a
+// positive finite number (an unmetered dish has none: v1.8.0 omits
+// live.powerW and a v1.7.0 daemon wrote 0) and its sample is known and
+// within the 30 s a snapshot may age (isStale). Anything else is null, which
+// prints as a dash — never 0, never an earlier reading.
+function livePowerW(s, nowS) {
+  if (!s || !s.ok || !(s.sampleTs > 0) || !nonnegative(nowS) || nowS - s.sampleTs > 30) return null
+  return num(liveValues(s).powerW)
+}
+
 function localDate(ts) {
   var d = new Date(ts * 1000)
   function pad(x) { return (x < 10 ? "0" : "") + x }
@@ -1196,7 +1211,7 @@ function summary(status, nowS) {
     parts.push("↓" + fmtMbps(live.downMbps) + " ↑" + fmtMbps(live.upMbps))
   // Power only when the dish meters it: an unmetered one has no reading
   // (v1.8.0 omits it; a v1.7.0 daemon wrote 0), and that is no "0.0 W".
-  var pw = num(live.powerW)
-  if (pw !== null && pw > 0 && status.sampleTs && nowS - status.sampleTs <= 30) parts.push(fmtW(pw))
+  var pw = livePowerW(status, nowS)
+  if (pw !== null) parts.push(fmtW(pw))
   return plain(parts.join("  ·  "))
 }
