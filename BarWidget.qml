@@ -271,6 +271,12 @@ BarWidget {
   readonly property var panelItem: panelLoader.item
   readonly property bool opened: root.panelItem ? root.panelItem.opened === true : false
 
+  // The daemon published a fresh status.json while the dashboard was open.
+  // The status reader of the source in use watches its file only then (see
+  // the readers below) and signals each replacement; the reread that follows
+  // is the panel's (refreshOpen), never a tick: a tick also pushes settings.
+  signal statusPublished()
+
   function open() { if (root.panelItem) root.panelItem.open() }
   function close() { if (root.panelItem) root.panelItem.close() }
   function togglePanel() { if (root.panelItem) root.panelItem.toggle() }
@@ -308,12 +314,22 @@ BarWidget {
   // is always the file as it is now. Plain blockLoading keeps serving the
   // previous read until an async one lands: that put the bar one tick behind
   // and would make the freshness choice on stale text.
+  //
+  // While the dashboard is open, the reader of the source in use also
+  // watches its file. The daemon replaces status.json by rename and nothing
+  // told the panel: it showed the old snapshot until its own 2 s tick. A
+  // replacement now raises statusPublished at once. FileView signals but
+  // does not reread, and the signal comes after the rename, so a refresh
+  // that follows it reads the new file. Closed, nothing is watched: the bar
+  // reads on its own cadence, with no watcher and no extra wakeup.
   FileView {
     id: runStatus
     path: root.runtimeStateDir + "/status.json"
     preload: false
     blockAllReads: true
     printErrors: false
+    watchChanges: root.opened && root.source === Model.SOURCE_RUNTIME
+    onFileChanged: root.statusPublished()
   }
   FileView {
     id: mirrorStatus
@@ -321,6 +337,8 @@ BarWidget {
     preload: false
     blockAllReads: true
     printErrors: false
+    watchChanges: root.opened && root.source === Model.SOURCE_MIRROR
+    onFileChanged: root.statusPublished()
   }
 
   // ---- daemon lifetime ----
