@@ -939,9 +939,13 @@ Panel {
               visible: root.hasPower
               width: root.narrow ? parent.width : (parent.width - parent.spacing) / 2
               title: "Power"
-              // A reading above zero only: an unmetered dish is a dash, never
-              // "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon wrote 0).
-              valueText: Model.fmtW(root.freshPlot ? root.live.powerW : null)
+              // Status's own reading (Model.livePowerW), not the chart's: the
+              // bar reads status on its own timer, so the chart trails by a
+              // revision between reads and valid watts must not blank until
+              // it catches up. Above zero only: an unmetered dish is a dash,
+              // never "0.0 W" (v1.8.0 omits live.powerW; a v1.7.0 daemon
+              // wrote 0).
+              valueText: Model.fmtW(Model.livePowerW(root.s, root.nowS))
               series: Model.decimate(root.h ? root.h.powerW : [], Math.max(1, width))
               autoScale: true
               maxValue: 60
