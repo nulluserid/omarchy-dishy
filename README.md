@@ -227,7 +227,8 @@ Opening the dashboard tells `starlinkd` to refresh immediately and poll fast
 (`starlinkd panel open` over a small Unix socket); closing it ends the fast
 polling lease. While the dashboard is open, the widget also rereads status as
 soon as `starlinkd` publishes it, so the dashboard and the bar readout follow
-each publication whatever the bar refresh interval is; closed, the bar reads
+the daemon's publications whatever the bar refresh interval is; a 2 s refresh
+is the fallback should a publication's signal be missed. Closed, the bar reads
 on its own interval and watches nothing. Off-network detection uses the exact
 dish gRPC target
 answering back *as a Starlink dish* (dish device info present; a cable modem
