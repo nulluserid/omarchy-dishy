@@ -1002,7 +1002,11 @@ Panel {
               plotHeight: 50
               extraHeight: root.narrow ? 0 : root.dayExtra
               area: true
-              showLiveDot: root.freshPlot
+              // The live dot follows the number's rule: a missing latest sample
+              // (a firmware gap) is no current reading, and the chart must not
+              // mark an earlier or averaged one as live beside the dash. The
+              // line itself stays, gaps included.
+              showLiveDot: root.freshPlot && Model.livePowerW(root.s, root.nowS) !== null
               gridColumns: 3
               scaleUnit: "W"
               axisTicks: ["-15m", "-10m", "-5m", root.h ? Model.fmtClock(root.h.ts, true) : "—"]
